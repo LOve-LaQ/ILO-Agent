@@ -8,6 +8,7 @@ ILO-Agent Demo 核心配置
 import os
 import sys
 from pathlib import Path
+from typing import Optional
 
 from pydantic_settings import BaseSettings
 from loguru import logger
@@ -66,8 +67,39 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 14
     refresh_cookie_name: str = "ilo_refresh"
-    cookie_secure: bool = False
+    # None = 未显式配置 → 按环境自动推导（生产 True / 开发 False）。
+    # 显式 true/false 仍可覆盖，用于「本地 HTTPS 调试」或「HTTP 内网演示」这类例外。
+    # 只看 cookie_secure 布尔值无法区分「没配」与「显式 false」，故类型必须为 Optional。
+    cookie_secure: Optional[bool] = None
     cookie_domain: str = ""
+
+    # 生产模式判定：显式开发值，且**未开启单端口部署**时才是开发。
+    # 【为什么反转默认值】旧实现是 `env in ("production","prod")` 才算生产 —— 忘了配
+    # 环境变量就静默当开发，整套 fail-closed 自检全部失效。现在两条独立信号任一命中
+    # 即按生产：(1) ENVIRONMENT 不是开发白名单值（空 / 拼错 / 大小写异常都算生产）；
+    # (2) SERVE_FRONTEND=true —— 单端口同源只在真正部署时开启，就算 ENVIRONMENT
+    # 忘了改成 production，部署形态本身也会把自检拉满。
+    @property
+    def is_development(self) -> bool:
+        explicit_dev = (self.environment or "").strip().lower() in (
+            "development", "dev", "local", "test", "testing"
+        )
+        return explicit_dev and not self.serve_frontend
+
+    @property
+    def is_production(self) -> bool:
+        return not self.is_development
+
+    @property
+    def effective_cookie_secure(self) -> bool:
+        """refresh Cookie 的 Secure 位：显式配置优先，否则按环境推导。
+
+        生产默认 True —— 上线若是 HTTPS 却忘配，旧实现会静默下发无 Secure 的长效
+        refresh cookie。开发默认 False，否则本地 http://127.0.0.1 根本收不到 cookie。
+        """
+        if self.cookie_secure is not None:
+            return self.cookie_secure
+        return self.is_production
 
     # 入口加固（阶段 5）：限流与登录失败锁定
     # 限额配 0 或负数表示「该规则不生效」，便于排查时临时放行
@@ -191,6 +223,18 @@ class Settings(BaseSettings):
 
     # 账号注销（阶段 5）：冷静期内可撤销，到期执行匿名化
     account_deletion_grace_days: int = 15
+    # 数据生命周期清理的定时任务。默认开启，每天跑一次；缺 Redis 时退化为
+    # 「每个进程各跑一次」——清理本身幂等（按时间戳筛选 + 匿名化有 deleted_at 哨兵），
+    # 多跑不会重复删数据，因此这里也用 fail-open 而非阻断启动。
+    cleanup_enabled: bool = True
+    cleanup_cron_hour: int = 3
+    cleanup_cron_minute: int = 0
+    # 关闭时等待清理任务收尾的最长时间（秒）。任务本身是同步 DB IO，
+    # 超时就 cancel 掉，避免服务关闭被慢查询拖住。
+    cleanup_shutdown_timeout_seconds: float = 5.0
+    # 启动期安全自检总开关。生产默认必须开；只在「明确知道这是测试替身」的场景
+    # （如单端口静态托管的契约测试、不连真实依赖的 smoke test）才显式关掉。
+    security_selfcheck_enabled: bool = True
 
     # 个人信息保护（阶段 5）
     # IP 落库前用该 secret 做 HMAC；留空则**不记录** IP（宁可不记，也不落明文）

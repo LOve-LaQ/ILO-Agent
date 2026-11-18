@@ -7,17 +7,23 @@
 # 对外只暴露 8000：FastAPI 同源托管前端，内网穿透时只需给 cpolar 一条隧道。
 # Redis / Qdrant 只绑 127.0.0.1（本机 start_dev.py 仍可探活，公网不可见）；
 # PostgreSQL 不映射宿主端口（本机已有 16/18 实例在 5432，避免冲突）。
-# IMPORTANT: 生产必须设 JWT_SECRET、COOKIE_SECURE=true（HTTPS），并改掉下方 PG 口令。
+# IMPORTANT: 生产必须设 JWT_SECRET、POSTGRES_PASSWORD（用强口令替换示例），
+# 配真实 VAPTCHA / SMTP；COOKIE_SECURE 在 HTTPS 下自动推导为 true。
+# 口令 / 密钥全部走 .env，不在此文件写死；POSTGRES_PASSWORD 缺失时 compose 拒绝启动。
 
 x-app-env: &app-env
   # 容器内部走服务名，不复用 .env 里的 127.0.0.1（那是给本机开发用的）
-  DATABASE_URL: postgresql+psycopg2://ilo:ilo_dev_2026@postgres:5432/ilo_agent
+  # 口令由运维显式提供：写死默认值 = 忘配时静默用一个全网皆知的弱口令。
+  DATABASE_URL: postgresql+psycopg2://ilo:${POSTGRES_PASSWORD:?请先在 backend/.env 设置 POSTGRES_PASSWORD}@postgres:5432/ilo_agent
   REDIS_URL: redis://redis:6379/0
   QDRANT_URL: http://qdrant:6333
   # Docker 网桥地址随宿主变化，放行整个网段，隧道注入的 XFF 才能用于限流
   TRUSTED_PROXY_IPS: 127.0.0.1,::1,172.16.0.0/12,192.168.0.0/16
   SERVE_FRONTEND: "true"
   FRONTEND_DIST: /app/frontend/dist
+  # 单端口同源即视为生产形态（config.is_production 会据此强制拉满安全自检），
+  # 这里仍显式声明，避免「忘改 ENVIRONMENT」成为唯一依赖。
+  ENVIRONMENT: production
 
 services:
   # 应用：前端 + 后端在同一个镜像、同一个端口
@@ -85,7 +91,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ilo
-      POSTGRES_PASSWORD: ilo_dev_2026
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请先在 backend/.env 设置 POSTGRES_PASSWORD}
       POSTGRES_DB: ilo_agent
     volumes:
       - postgres_data:/var/lib/postgresql/data

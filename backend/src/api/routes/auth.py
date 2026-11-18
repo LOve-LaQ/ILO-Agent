@@ -45,6 +45,7 @@ from src.core.rate_limit import (
     rate_limit,
 )
 from src.core.security import (
+    DUMMY_PASSWORD_HASH,
     access_token_expires_in,
     decode_token,
     hash_password,
@@ -123,7 +124,9 @@ def _set_refresh_cookie(response: Response, token: str, expires_at: datetime) ->
         value=token,
         max_age=max_age,
         httponly=True,
-        secure=settings.cookie_secure,
+        # 由 Settings 推导：显式 COOKIE_SECURE 优先，否则生产 True / 开发 False。
+        # 直接读 cookie_secure 会在「未配置」时拿到 None（开发留给 http，生产自动 HTTPS）。
+        secure=settings.effective_cookie_secure,
         samesite="lax",
         path=REFRESH_COOKIE_PATH,
         domain=settings.cookie_domain or None,
@@ -157,6 +160,16 @@ def _access_sid(request: Request) -> Optional[str]:
         return decode_token(token, expected_type="access").get("sid")
     except jwt.PyJWTError:
         return None
+
+
+def _verify_password_constant_time(raw: str, user: Optional[User]) -> bool:
+    """校验密码，账号不存在时也跑一次等价 bcrypt，抹平响应时间差。
+
+    统一话术防的是「响应内容」枚举，但「账号存在→校验 bcrypt（慢）」与
+    「账号不存在→直接短路（快）」的时间差同样是枚举信号。让两条路径都做
+    一次同规格 bcrypt 后，攻击者只能从响应内容判断，而无法从耗时区分。
+    """
+    return verify_password(raw, user.password_hash if user is not None else DUMMY_PASSWORD_HASH)
 
 
 def _resolve_user_by_identifier(db, identifier: str) -> Optional[User]:
@@ -356,8 +369,9 @@ def login(
 
     user = _resolve_user_by_identifier(db, identifier)
 
-    # 账号不存在与密码错误返回同一提示，避免账号枚举
-    if user is None or not verify_password(data.password, user.password_hash):
+    # 账号不存在与密码错误返回同一提示、且耗时一致（都跑一次 bcrypt），
+    # 同时堵住「响应内容」与「响应时间」两种枚举通道。
+    if not _verify_password_constant_time(data.password, user):
         record_failure(identifier)
         raise ILOException(
             "INVALID_CREDENTIALS", "邮箱/用户名或密码不正确。", status_code=401
@@ -736,8 +750,10 @@ def account_delete_cancel(
     # 宣告「密码是对的」—— 匿名端点就此变成密码预言机，任何账号的密码都能被离线
     # 判对错。现在两者共用同一 code / 状态码 / 话术，攻击者无法从响应区分，
     # 而本人仍能从「成功」与「失败」判断撤销是否生效。
-    credentials_ok = user is not None and verify_password(data.password, user.password_hash)
-    if not credentials_ok or user.deletion_requested_at is None:
+    # 密码校验走统一时序：账号不存在也做一次 bcrypt，避免这条匿名入口
+    # 用响应时间泄露「账号是否存在」。与下方合并响应一起，堵死内容 + 时间两条枚举通道。
+    credentials_ok = _verify_password_constant_time(data.password, user)
+    if not credentials_ok or user is None or user.deletion_requested_at is None:
         record_failure(identifier)
         raise ILOException(
             "INVALID_CREDENTIALS",

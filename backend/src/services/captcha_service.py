@@ -192,40 +192,128 @@ def verify_captcha(
 
 
 def assert_security_config() -> None:
-    """启动期安全自检（生产环境配错就直接拒绝启动）
+    """启动期安全自检（生产默认 fail-closed，开发只告警）
 
-    这类检查必须在**启动时**做而不是等第一次注册才发现：配错的代价是整个注册入口
-    失去防护，越早暴露越好。开发环境只告警，不阻塞本地跑起来。
+    这类检查必须在启动时做而不是等第一次注册才发现：配错的代价是整个注册入口
+    失去防护、或用户永远收不到重置邮件。默认按**生产**处理（见 settings.is_production），
+    只有显式设了 ENVIRONMENT=development / dev / local / test 才降级为告警 ——
+    忘配环境变量不再等于「自动进入无害的开发模式」。
+
+    开发一个都不能少：
+    1. JWT_SECRET 已配置且足够长（缺了连 token 都签不出来）；
+    2. 人机校验已启用且凭证不是占位值（注册 / 找回 / 重置的公共闸门）；
+    3. 邮件走真实 SMTP（否则重置链接只进库，用户永远收不到）；
+    4. IP_HASH_SECRET 已配置（否则会话不记录任何来源，异常登录无法追溯）；
+    5. 同源部署时 frontend_base_url 不能指向 127.0.0.1（邮件里的链接会打回本地）。
     """
-    is_production = (settings.environment or "").lower() in ("production", "prod")
+    from src.core.security import MIN_SECRET_BYTES
 
-    if settings.captcha_provider.strip().lower() == "vaptcha" and not (
+    is_production = settings.is_production
+    issues: list[str] = []
+
+    def _fail_or_warn(message: str) -> None:
+        # 收集而非立即抛：运维一次就能看到所有错配，不必反复改一项重启一次。
+        issues.append(message)
+
+    def _is_placeholder(value: str, prefixes: tuple[str, ...]) -> bool:
+        low = (value or "").strip().lower()
+        return (not low) or any(low.startswith(p) for p in prefixes)
+
+    # ---- 1. JWT 密钥 ----
+    secret = settings.jwt_secret or ""
+    if len(secret.encode("utf-8")) < MIN_SECRET_BYTES:
+        _fail_or_warn(
+            f"JWT_SECRET 未配置或不足 {MIN_SECRET_BYTES} 字节（当前 {len(secret.encode('utf-8'))} 字节）。"
+            "生成：python -c \"import secrets; print(secrets.token_urlsafe(48))\""
+        )
+
+    # ---- 2. 人机校验 ----
+    provider = settings.captcha_provider.strip().lower()
+    if provider == "vaptcha" and not (
         settings.vaptcha_vid and settings.vaptcha_key
     ):
-        message = (
+        _fail_or_warn(
             "CAPTCHA_PROVIDER=vaptcha 但未配置 VAPTCHA_VID / VAPTCHA_KEY，"
             "人机校验无法执行。"
         )
-        if is_production:
-            raise RuntimeError(message)
-        logger.warning(f"[WARN] {message}（开发环境将以 off 降级运行）")
-        settings.captcha_provider = "off"
+        # 开发环境下模拟「已关闭」的行为，保持与既有用例一致；生产会在末尾统一抛错。
+        if not is_production:
+            settings.captcha_provider = "off"
 
-    # 生产环境严禁「静默无验证」：显式 off 或任何解析为 NullVerifier 的取值一律拒绝启动。
-    # 放在 vaptcha 分支之后：生产缺 key 会先抛出上面那条更具体的错误；这里兜住
-    # 「图省事把 provider 改成 off」这条最容易发生、且原本不会报错的误配路径 ——
-    # 它比缺 key 更隐蔽：没有任何告警，注册入口就是裸的。
-    if is_production and not is_captcha_enabled():
-        raise RuntimeError(
-            "CAPTCHA_PROVIDER=off 只允许在非生产环境运行；生产环境必须启用人机校验"
-            "（设置 CAPTCHA_PROVIDER=vaptcha 并配置 VAPTCHA_VID / VAPTCHA_KEY）。"
+    # 显式 off：生产一律拒绝（最隐蔽的误配 —— 没有任何告警，注册入口就是裸的）
+    if not is_captcha_enabled():
+        _fail_or_warn(
+            "CAPTCHA_PROVIDER=off 不允许用于生产；请设置 CAPTCHA_PROVIDER=vaptcha "
+            "并配置 VAPTCHA_VID / VAPTCHA_KEY。"
         )
 
+    # 占位值检测：假凭证比空凭证更危险 —— 空值会被上面拦下，占位值却能让自检通过，
+    # 然后在第一次注册时验签失败，把注册入口变成「谁也进不来」。
+    if provider == "vaptcha":
+        if _is_placeholder(
+            settings.vaptcha_vid, ("your_", "id_xxx", "xxx", "placeholder", "changeme")
+        ) or (
+            settings.vaptcha_vid.strip().lower().startswith("id_")
+            and len(settings.vaptcha_vid.strip()) < 24
+        ):
+            _fail_or_warn("VAPTCHA_VID 仍是占位值，请换成真实验证单元 ID。")
+        if _is_placeholder(
+            settings.vaptcha_key, ("your_", "key_xxx", "xxx", "placeholder", "changeme")
+        ) or (
+            settings.vaptcha_key.strip().lower().startswith("key_")
+            and len(settings.vaptcha_key.strip()) < 32
+        ):
+            _fail_or_warn("VAPTCHA_KEY 仍是占位值，请换成真实密钥。")
+
+    # ---- 3. 邮件投递 ----
     if settings.email_provider.strip().lower() == "console":
-        message = "EMAIL_PROVIDER=console 只把邮件写入数据库，不会真正投递。"
-        if is_production:
-            raise RuntimeError(f"{message} 生产环境请配置 EMAIL_PROVIDER=smtp。")
-        logger.info(f"[INFO] {message}（开发环境）")
+        _fail_or_warn(
+            "EMAIL_PROVIDER=console 只把邮件写入数据库，不会真正投递；"
+            "生产环境必须设 EMAIL_PROVIDER=smtp 并配置 SMTP_HOST / SMTP_USER / SMTP_PASSWORD / SMTP_FROM。"
+        )
+    else:
+        for field, label in (
+            (settings.smtp_host, "SMTP_HOST"),
+            (settings.smtp_user, "SMTP_USER"),
+            (settings.smtp_password, "SMTP_PASSWORD"),
+            (settings.smtp_from, "SMTP_FROM"),
+        ):
+            if not (field or "").strip():
+                _fail_or_warn(f"EMAIL_PROVIDER=smtp 但 {label} 未配置，邮件无法投递。")
+
+    # ---- 4. Cookie Secure：生产不允许显式关掉 ----
+    if is_production and settings.cookie_secure is False:
+        _fail_or_warn(
+            "生产环境 COOKIE_SECURE=false 会让长效 refresh token 经明文传输；"
+            "HTTPS 部署请设 true 或留空让系统自动推导。"
+        )
+
+    # ---- 5. IP 脱敏密钥 ----
+    if not (settings.ip_hash_secret or "").strip():
+        _fail_or_warn(
+            "IP_HASH_SECRET 未配置：会话与行为流水将不记录任何来源，"
+            "异常登录无法追溯。生成：python -c \"import secrets; print(secrets.token_urlsafe(48))\""
+        )
+
+    # ---- 6. 邮件链接的回跳地址 ----
+    base = (settings.frontend_base_url or "").strip().lower()
+    if not base or "127.0.0.1" in base or "localhost" in base:
+        _fail_or_warn(
+            f"FRONTEND_BASE_URL={base or '(空)'} 指向本地地址；"
+            "生产环境重置密码 / 邮箱确认邮件里的链接会把用户带回 127.0.0.1。"
+        )
+
+    # ---- 统一收口：生产一次性抛全部问题，开发只逐条告警 ----
+    if not issues:
+        logger.info("[安全自检] 生产安全配置检查通过")
+        return
+    if is_production:
+        detail = "\n  ".join(f"{i + 1}. {msg}" for i, msg in enumerate(issues))
+        raise RuntimeError(
+            f"[安全自检] 生产环境有 {len(issues)} 项安全配置不合规，拒绝启动：\n  {detail}"
+        )
+    for msg in issues:
+        logger.warning(f"[WARN] [安全自检] {msg}（开发环境放行，生产会拒绝启动）")
 
 
 __all__ = [

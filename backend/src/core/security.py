@@ -25,6 +25,13 @@ MIN_SECRET_BYTES = 32
 # bcrypt 只使用前 72 字节，注册时限制密码长度避免「超长密码静默等价」
 MAX_PASSWORD_BYTES = 72
 
+# 账号不存在时用来「假装算一次密码」的固定哈希。
+# 为什么需要：若 user is None 直接短路返回，响应比「账号存在但密码错」快一个
+# bcrypt 的量级（~200ms），攻击者据此可枚举账号 —— 而统一话术本身是防不住时间差的。
+# 用同规格 bcrypt 串做一次等价校验，让两条路径耗时一致。此串不对应任何可用密码，
+# 由 `CryptContext.hash` 预生成，仅用于耗时对齐。
+DUMMY_PASSWORD_HASH = "$2b$12$3wujfUnopqpOZrC.qHEWzOr98z98eVzrA9bNd0i/rXvo9SxJBA/Ju"
+
 _pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 

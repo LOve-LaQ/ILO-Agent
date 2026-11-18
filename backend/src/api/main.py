@@ -154,7 +154,9 @@ def create_application() -> FastAPI:
 
     # 启动期安全自检：生产环境把「人机校验未配置」「邮件用 console」这类
     # 「忘了配 = 没防护」的错配在启动时就挡下，而不是等第一次注册才暴露。
-    assert_security_config()
+    # 唯一可关闭的场景是明确的测试替身（静态托管契约测试等），生产不得关。
+    if settings.security_selfcheck_enabled:
+        assert_security_config()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -165,10 +167,13 @@ def create_application() -> FastAPI:
         running —— 运维看到一条「进行中」，实际那个任务早已不存在。
         关闭：取消还在跑的任务，让它们尽快落终态，而不是等下一次启动再兜。
         """
-        from src.services import task_runner, warmup
+        from src.services import cleanup_scheduler, task_runner, warmup
         from src.services.collection_service import recover_orphan_batches
 
         await asyncio.to_thread(recover_orphan_batches)
+        # 数据生命周期清理（冷静期到期匿名化 + 保留期删除）挂进进程：
+        # 此前只有 CLI 脚本、没有任何调度方，等于线上永不执行。
+        cleanup_scheduler.start_cleanup_scheduler()
         # 首页依赖在这里**同步**预热完（约 1s），而不是丢后台任务：
         # 丢后台的话，首个用户的请求会和预热抢同一个模块导入锁，同一份工作做两遍，
         # 实测把一次几十毫秒的请求拖到 4s。宁可启动晚 1s，也不要让用户等。
@@ -179,6 +184,7 @@ def create_application() -> FastAPI:
         try:
             yield
         finally:
+            await cleanup_scheduler.stop_cleanup_scheduler()
             await task_runner.shutdown()
 
     app = FastAPI(

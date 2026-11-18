@@ -21,7 +21,12 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def spa_client(monkeypatch):
-    """开启同源托管的客户端（不进入 with，避免触发 lifespan 预热）"""
+    """开启同源托管的客户端（不进入 with，避免触发 lifespan 预热）
+
+    serve_frontend=True 会被安全自检视为「生产形态」并拉满 fail-closed；
+    这里只验证静态托管契约，显式关掉自检（生产默认开，不可误配关闭）。
+    """
+    monkeypatch.setattr(settings, "security_selfcheck_enabled", False)
     monkeypatch.setattr(settings, "serve_frontend", True)
     monkeypatch.setattr(settings, "frontend_dist", str(DIST))
     return TestClient(create_application())

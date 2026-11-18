@@ -25,6 +25,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
     LOG_LEVEL=INFO \
+    # 镜像自身即生产形态：即使 compose / .env 忘配，启动自检也按生产 fail-closed。
+    ENVIRONMENT=production \
     # 单端口同源：后端直接托管 Stage 1 的产物
     SERVE_FRONTEND=true \
     FRONTEND_DIST=/app/frontend/dist
