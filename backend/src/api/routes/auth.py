@@ -60,6 +60,7 @@ from src.schemas.auth import (
     AuthSessionListResponse,
     CaptchaConfigResponse,
     EmailConfirmRequest,
+    EmailResendRequest,
     LoginRequest,
     LogoutResponse,
     PasswordChangeRequest,
@@ -67,6 +68,7 @@ from src.schemas.auth import (
     PasswordResetRequest,
     RefreshTokenResponse,
     RegisterRequest,
+    RegisterResponse,
     SessionRevokeResponse,
     SimpleMessageResponse,
     TokenResponse,
@@ -80,12 +82,13 @@ from src.services.email_verification_service import (
     send_verification_email,
 )
 from src.services.login_guard import (
+    account_subject,
     clear_failures,
     current_failures,
     is_locked,
     record_failure,
 )
-from src.services.password_reset_service import issue_token, resolve_token
+from src.services.password_reset_service import consume_token, issue_token, resolve_token
 from src.services.session_service import (
     get_session_for_user,
     list_active_sessions,
@@ -105,7 +108,7 @@ REFRESH_COOKIE_PATH = "/api/v1/auth"
 _LOCKED_MESSAGE = "登录尝试过于频繁，请稍后再试。"
 
 # 邮箱确认统一话术：不区分「签名不对 / 类型不对 / 已过期 / 账号已注销」
-_EMAIL_CONFIRM_INVALID_MESSAGE = "确认链接无效或已过期，请登录后在账户设置里重新发送。"
+_EMAIL_CONFIRM_INVALID_MESSAGE = "确认链接无效或已过期，请在登录页重新发送验证邮件。"
 
 
 def _now() -> datetime:
@@ -252,14 +255,14 @@ def _deletion_email_body(username: str, grace_days: int) -> str:
 
 @router.post(
     "/register",
-    response_model=TokenResponse,
+    response_model=RegisterResponse,
     status_code=201,
     dependencies=[Depends(rate_limit(REGISTER_IP))],
 )
 def register(
-    data: RegisterRequest, request: Request, response: Response, db: DbSession
-) -> TokenResponse:
-    """注册并直接进入登录态（返回 access，种下 refresh Cookie 与会话行）"""
+    data: RegisterRequest, request: Request, db: DbSession
+) -> RegisterResponse:
+    """创建账号并发送验证邮件；**不自动登录**，确认邮箱后才能登录。"""
     _require_captcha(
         data.captcha_token,
         request,
@@ -307,12 +310,10 @@ def register(
     if data.accept_terms:
         _record_consent(db, user, request)
 
-    access_token, refresh_token, refresh_expires_at = start_session(db, user, request)
-    _set_refresh_cookie(response, refresh_token, refresh_expires_at)
     # 日志只记 id：username/email 属 PII，不应出现在日志
-    logger.info(f"User registered: id={user.id}")
+    logger.info(f"User registered (pending email verification): id={user.id}")
 
-    # 行为溯源：注册即登录，这条流水是用户行为链的起点
+    # 行为溯源：账号创建是用户行为链的起点
     log_activity(
         "register",
         user_id=user.id,
@@ -321,15 +322,18 @@ def register(
         request=request,
     )
 
-    # 确认邮件：**非阻塞**（send_email 内部吞异常）。注册不校验邮箱真实性，
-    # 因此用这封信让「填错邮箱」提前暴露 —— 收不到就说明地址可能不对，
-    # 免得等到真忘了密码、走找回流程时才发现。
+    # 验证邮件：**非阻塞**（send_email 内部吞异常）。账号已落库但
+    # email_verified_at 为空，登录会被 403 EMAIL_NOT_VERIFIED 拦住，
+    # 直到用户点开邮件里的确认链接。
     send_verification_email(user)
 
-    return TokenResponse(
-        access_token=access_token,
-        expires_in=access_token_expires_in(),
-        user=_to_public(user),
+    return RegisterResponse(
+        message=(
+            "注册成功，验证邮件已发送，请查收"
+            f"（{settings.email_verification_expire_hours} 小时内有效）。"
+            "点击邮件里的链接确认邮箱后即可登录。"
+        ),
+        email=email,
     )
 
 
@@ -344,10 +348,16 @@ def login(
     """邮箱或用户名 + 密码登录"""
     identifier = data.identifier.strip()
 
-    # 账号维度限流：与 IP 维度互补，拦住「换 IP 打同一个账号」的撞库
-    enforce(LOGIN_ACCOUNT, subject_fingerprint(identifier), message=_LOCKED_MESSAGE)
+    # 先解析账号，再决定账号维度的分桶主体：email 与 username 是同一个账号的
+    # 两个别名，必须落到同一个桶，否则换个标识就能绕开锁定与强制验证码。
+    # 解析本身对存在/不存在的账号都是一次等价 select，不引入枚举时间差。
+    user = _resolve_user_by_identifier(db, identifier)
+    subject = account_subject(user.id if user is not None else None, identifier)
 
-    locked, retry_after = is_locked(identifier)
+    # 账号维度限流：与 IP 维度互补，拦住「换 IP 打同一个账号」的撞库
+    enforce(LOGIN_ACCOUNT, subject_fingerprint(subject), message=_LOCKED_MESSAGE)
+
+    locked, retry_after = is_locked(subject)
     if locked:
         raise ILOException(
             "RATE_LIMITED",
@@ -357,7 +367,7 @@ def login(
         )
 
     # 已有失败记录时才要求人机校验：正常用户不该被每次登录打扰
-    if is_captcha_enabled() and current_failures(identifier) > 0:
+    if is_captcha_enabled() and current_failures(subject) > 0:
         _require_captcha(
             data.captcha_token,
             request,
@@ -367,12 +377,10 @@ def login(
             ip=data.captcha_ip,
         )
 
-    user = _resolve_user_by_identifier(db, identifier)
-
     # 账号不存在与密码错误返回同一提示、且耗时一致（都跑一次 bcrypt），
     # 同时堵住「响应内容」与「响应时间」两种枚举通道。
     if not _verify_password_constant_time(data.password, user):
-        record_failure(identifier)
+        record_failure(subject)
         raise ILOException(
             "INVALID_CREDENTIALS", "邮箱/用户名或密码不正确。", status_code=401
         )
@@ -385,7 +393,16 @@ def login(
             )
         raise ILOException("USER_DISABLED", "账号已被停用。", status_code=403)
 
-    clear_failures(identifier)
+    # 密码正确才算「不是撞库」：先清失败计数，再按邮箱验证状态拦下。
+    # 放在密码校验之后，避免未验证状态给攻击者提供免费的存在性信号。
+    clear_failures(subject)
+    if user.email_verified_at is None:
+        raise ILOException(
+            "EMAIL_NOT_VERIFIED",
+            "邮箱尚未验证，请先点击验证邮件里的链接完成验证。",
+            status_code=403,
+        )
+
     access_token, refresh_token, refresh_expires_at = start_session(db, user, request)
     _set_refresh_cookie(response, refresh_token, refresh_expires_at)
     logger.info(f"User logged in: id={user.id}")
@@ -434,6 +451,12 @@ def refresh(
     if not user.is_active:
         # 注销冷静期内的账号不再续期；停用账号同理
         raise ILOException("USER_DISABLED", "账号已被停用。", status_code=403)
+    if user.email_verified_at is None:
+        raise ILOException(
+            "EMAIL_NOT_VERIFIED",
+            "邮箱尚未验证，请先点击验证邮件里的链接完成验证。",
+            status_code=403,
+        )
 
     # 轮换：正常路径会换发新 refresh；并发宽限路径只补发 access（refresh_token=None）
     result = rotate_session(db, user=user, jti=payload.get("jti"), request=request)
@@ -581,14 +604,19 @@ def password_reset(
     if reason:
         raise ILOException("WEAK_PASSWORD", reason, status_code=400)
 
+    # 原子核销：并发重放时只有一个请求能把 used_at 从 NULL 改掉。放在写密码之前，
+    # 抢不到的那个直接拒绝，不会覆盖赢家的密码。与写密码同事务，失败一起回滚。
+    if not consume_token(db, data.token):
+        raise ILOException(
+            "RESET_TOKEN_INVALID", "重置链接无效或已过期，请重新申请。", status_code=400
+        )
     user.password_hash = hash_password(data.new_password)
-    row.used_at = _now()
     db.commit()
 
-    # 密码变了，旧凭证一律作废；顺手清掉该账号的登录失败计数
+    # 密码变了，旧凭证一律作废；顺手清掉该账号的登录失败计数。
+    # 分桶主体与登录一致（user.id），email / username 别名共用同一个桶。
     revoke_all_sessions(db, user.id)
-    clear_failures(user.email)
-    clear_failures(user.username)
+    clear_failures(account_subject(user.id))
     logger.info(f"Password reset completed: id={user.id}")
 
     log_activity(
@@ -629,8 +657,7 @@ def password_change(
     db.commit()
 
     revoked = revoke_all_sessions(db, user.id, except_sid=_access_sid(request))
-    clear_failures(user.email)
-    clear_failures(user.username)
+    clear_failures(account_subject(user.id))
     logger.info(f"Password changed: id={user.id} revoked_sessions={revoked}")
 
     log_activity(
@@ -714,16 +741,21 @@ def account_delete_cancel(
     【为什么这里要按登录同等级别加固】账号停用后拿不到任何会话，本端点只能靠
     密码自证身份 —— 也就是说它是一条**匿名可达的密码校验入口**。此前它没有任何
     闸门，攻击者可以拿它当「不触发登录锁定」的撞库旁路。现在补齐四件事：
-    1. IP 限流（路由级）+ 账号维度节流（与登录**共用同一个失败桶**，换 IP 打同一
-       账号一样会被拦，也不会因为换端点而多拿到一份尝试配额）；
+    1. IP 限流（路由级）+ 账号维度节流（与登录**共用同一个失败桶**，按 user.id
+       分桶 —— 换 IP、换端点、换 email/username 别名打同一账号都会被拦）；
     2. 人机校验（与注册/找回/重置同为强制）；
     3. 失败计数（与登录共用 `record_failure`），成功后清零；
     4. 响应不可区分 —— 见下方 INVALID_CREDENTIALS 处的注释。
     """
     identifier = data.identifier.strip()
 
-    enforce(LOGIN_ACCOUNT, subject_fingerprint(identifier), message=_LOCKED_MESSAGE)
-    locked, retry_after = is_locked(identifier)
+    # 与登录共用同一个账号主体：email / username 别名必须落到同一个桶，
+    # 否则这条匿名密码校验端点会变成「不触发登录锁定」的撞库旁路。
+    user = _resolve_user_by_identifier(db, identifier)
+    subject = account_subject(user.id if user is not None else None, identifier)
+
+    enforce(LOGIN_ACCOUNT, subject_fingerprint(subject), message=_LOCKED_MESSAGE)
+    locked, retry_after = is_locked(subject)
     if locked:
         raise ILOException(
             "RATE_LIMITED",
@@ -743,8 +775,6 @@ def account_delete_cancel(
         ip=data.captcha_ip,
     )
 
-    user = _resolve_user_by_identifier(db, identifier)
-
     # 【必须把「密码错」与「没有待处理申请」合并成同一个响应】
     # 旧实现分开返回 401（凭证错）与 400（无待处理申请），于是「400」本身就等于
     # 宣告「密码是对的」—— 匿名端点就此变成密码预言机，任何账号的密码都能被离线
@@ -754,7 +784,7 @@ def account_delete_cancel(
     # 用响应时间泄露「账号是否存在」。与下方合并响应一起，堵死内容 + 时间两条枚举通道。
     credentials_ok = _verify_password_constant_time(data.password, user)
     if not credentials_ok or user is None or user.deletion_requested_at is None:
-        record_failure(identifier)
+        record_failure(subject)
         raise ILOException(
             "INVALID_CREDENTIALS",
             "邮箱/用户名或密码不正确，或该账号当前没有待处理的注销申请。",
@@ -766,7 +796,7 @@ def account_delete_cancel(
     user.is_active = True
     db.commit()
     # 撤销成功等价于一次成功的身份验证，清掉失败计数，避免历史失败把用户锁死
-    clear_failures(identifier)
+    clear_failures(subject)
     logger.info(f"Account deletion cancelled: id={user.id}")
 
     log_activity(
@@ -890,7 +920,7 @@ def email_confirm(
             request=request,
         )
 
-    return SimpleMessageResponse(status="ok", message="邮箱已确认，感谢你的配合。")
+    return SimpleMessageResponse(status="ok", message="邮箱已确认，现在可以登录了。")
 
 
 @router.post(
@@ -898,22 +928,35 @@ def email_confirm(
     response_model=SimpleMessageResponse,
     dependencies=[Depends(rate_limit(EMAIL_RESEND_IP))],
 )
-def email_resend(user: CurrentUser) -> SimpleMessageResponse:
-    """重发确认邮件（需登录）。
+def email_resend(
+    data: EmailResendRequest, request: Request, db: DbSession
+) -> SimpleMessageResponse:
+    """重发验证邮件（未登录可达，按 IP + 邮箱地址双维度限流）。
 
-    必须给用户一个自助重发的入口：这封信是**唯一**能发现「邮箱填错了」的手段，
-    一旦它丢了（进了垃圾箱、被误删），用户就再也无法确认 —— 那这封信等于白设计。
+    未验证账号无法登录，因此这个入口必须匿名可用 —— 否则「验证邮件丢了」就变成
+    账号永久锁死。响应不透露邮箱是否存在 / 是否已验证，防枚举。
     """
-    if user.email_verified_at is not None:
-        return SimpleMessageResponse(
-            status="ok", message="这个邮箱已经确认过了，无需重复确认。"
-        )
+    _ = request  # 限流依赖按 IP 分桶；此处保留参数以便与其它入口一致
+    email = str(data.email).strip().lower()
+    enforce(
+        EMAIL_RESEND_IP,
+        subject_fingerprint(email),
+        message="该邮箱的验证邮件发送过于频繁，请稍后再试。",
+    )
 
-    send_verification_email(user)
+    user = db.execute(select(User).where(User.email == email)).scalars().first()
+    if (
+        user is not None
+        and user.deleted_at is None
+        and user.is_active
+        and user.email_verified_at is None
+    ):
+        send_verification_email(user)
+
     return SimpleMessageResponse(
         status="ok",
         message=(
-            "确认邮件已发送，请查收"
+            "如果该邮箱已注册且尚未验证，我们已发送验证邮件，请查收"
             f"（{settings.email_verification_expire_hours} 小时内有效）。"
         ),
     )

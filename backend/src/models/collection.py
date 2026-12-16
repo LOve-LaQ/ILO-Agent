@@ -48,6 +48,14 @@ class CollectionBatch(Base):
     )
     # 本次抓取参数（limit / per_platform / time_range / force），用于复现
     params: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # 本次抓取的细分统计（输出侧）。与 params 严格区分：params 是「输入了什么」，
+    # stats 是「结果长什么样」。混在一起以后想按富化失败率排序就得解 JSON 猜结构。
+    #
+    # 当前写入：{"readme_target": 50, "readme_filled": 47}
+    # 【为什么必须有这一列】富化失败被刻意设计成不影响采集，所以 status 恒为
+    # succeeded —— 全抓到了和一张都没抓到在批次表里长得一模一样。没有 stats，
+    # 「半年后才发现 README 全靠简介兜底」就是必然结果，而不是意外。
+    stats: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")
     fetched_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

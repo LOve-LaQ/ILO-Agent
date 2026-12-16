@@ -2,9 +2,14 @@
 """个人中心（阶段 3 可追溯链路）：把「我的」数据变成服务端资产。
 
 - GET    /me/profile            : 用户信息 + 汇总统计
-- GET    /me/bookmarks          : 收藏列表（含卡片快照）
+- GET    /me/bookmarks          : 收藏列表（含卡片快照，可按分类/状态过滤）
 - POST   /me/bookmarks/{item_id}: 收藏（幂等）
+- PATCH  /me/bookmarks/{item_id}: 修改分类 / 备注 / 待看已读状态
 - DELETE /me/bookmarks/{item_id}: 取消收藏（幂等）
+- GET    /me/bookmark-folders   : 收藏分类列表（含每类数量与未分类数量）
+- POST   /me/bookmark-folders   : 新建收藏分类
+- PATCH  /me/bookmark-folders/{id}: 重命名收藏分类
+- DELETE /me/bookmark-folders/{id}: 删除收藏分类（其下收藏移回未分类）
 - GET    /me/sessions           : 学习记录列表
 - GET    /me/sessions/{id}      : 学习记录详情（含对话历史）
 - GET    /me/activities         : 行为时间线
@@ -16,28 +21,41 @@
   其余读取接口在数据库不可用时返回空列表，让页面优雅降级
 """
 
-from typing import Optional
+from typing import List, Optional
 
 import asyncio
 import json
 import re
+import uuid
 from datetime import datetime, timezone
 from urllib.parse import quote
 
 from fastapi import APIRouter, Query, Request, Response, status
+from loguru import logger
 
-from src.api.deps import CurrentUser
+from src.api.deps import CurrentUser, DbSession
 from src.core.db import is_database_configured
 from src.core.errors import ERROR_RESPONSES, ILOException
 from src.models.engagement import ACTION_TYPES
-from src.schemas.auth import UserPublic
+from src.models.engagement import BOOKMARK_STATUSES
+from src.schemas.auth import SimpleMessageResponse, UserPublic
 from src.schemas.me import (
     ActivityItem,
     ActivityListResponse,
+    BookmarkFolderCreateRequest,
+    BookmarkFolderItem,
+    BookmarkFolderListResponse,
+    BookmarkFolderUpdateRequest,
     BookmarkItem,
     BookmarkListResponse,
     BookmarkMutationResponse,
+    BookmarkUpdateRequest,
+    BookmarkUpdateResponse,
     DataExportResponse,
+    InterestOption,
+    InterestOptionsResponse,
+    InterestUpdateRequest,
+    InterestUpdateResponse,
     LearningStats,
     MeProfileResponse,
     SessionDetailResponse,
@@ -52,11 +70,17 @@ from src.services.activity_service import (
 )
 from src.services.bookmark_service import (
     BookmarkError,
+    BookmarkInputError,
     add_bookmark,
     count_bookmarks,
+    create_folder,
+    delete_folder,
     get_bookmarked_ids,
     list_bookmarks,
+    list_folders,
     remove_bookmark,
+    rename_folder,
+    update_bookmark,
 )
 from src.services.card_service import find_cards
 from src.services.learning_service import (
@@ -111,15 +135,50 @@ async def get_my_bookmarks(
     user: CurrentUser,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    folder_id: Optional[str] = Query(
+        None, description="按分类过滤：分类 id；传 uncategorized 表示未分类；留空为全部"
+    ),
+    status: Optional[str] = Query(None, description="按阅读状态过滤：unread | read"),
 ) -> BookmarkListResponse:
-    """收藏列表：卡片快照顺带返回，前端不必再逐个查卡片"""
-    rows = await asyncio.to_thread(list_bookmarks, user.id, limit=limit, offset=offset)
+    """收藏列表：卡片快照与分类 / 备注 / 状态顺带返回，前端不必再逐个查"""
+    uncategorized = False
+    if folder_id == "uncategorized":
+        uncategorized = True
+        folder_id = None
+    elif folder_id:
+        try:
+            uuid.UUID(folder_id)
+        except (TypeError, ValueError):
+            raise ILOException(
+                "FOLDER_NOT_FOUND", "分类不存在。", status_code=404
+            )
+
+    if status and status not in BOOKMARK_STATUSES:
+        raise ILOException(
+            "INVALID_BOOKMARK_STATUS",
+            f"不支持的阅读状态：{status}。",
+            status_code=400,
+        )
+
+    rows = await asyncio.to_thread(
+        list_bookmarks,
+        user.id,
+        limit=limit,
+        offset=offset,
+        folder_id=folder_id,
+        uncategorized=uncategorized,
+        status=status,
+    )
     cards = await asyncio.to_thread(find_cards, [row["item_id"] for row in rows])
 
     items = [
         BookmarkItem(
             item_id=row["item_id"],
             created_at=row["created_at"],
+            folder_id=row.get("folder_id"),
+            folder_name=row.get("folder_name"),
+            note=row.get("note"),
+            status=row.get("status") or "unread",
             # 卡片查不到（被清理 / 知识库不可用）时留 None：收藏本身不能因此消失
             card=cards.get(row["item_id"]),
         )
@@ -184,6 +243,213 @@ async def delete_bookmark(
             request=request,
         )
     return BookmarkMutationResponse(item_id=item_id, bookmarked=False, changed=removed)
+
+
+@router.patch("/bookmarks/{item_id}", response_model=BookmarkUpdateResponse)
+async def patch_bookmark(
+    item_id: str, data: BookmarkUpdateRequest, user: CurrentUser
+) -> BookmarkUpdateResponse:
+    """修改一条收藏的分类 / 备注 / 待看已读状态（只改显式传入的字段）"""
+    _ensure_db_available()
+
+    kwargs: dict = {}
+    provided = data.model_fields_set
+    if "folder_id" in provided:
+        kwargs["folder_id"] = data.folder_id
+    if "note" in provided:
+        kwargs["note"] = data.note
+    if "status" in provided:
+        kwargs["status"] = data.status
+
+    try:
+        row = await asyncio.to_thread(update_bookmark, user.id, item_id, **kwargs)
+    except BookmarkInputError as e:
+        raise ILOException(e.code, str(e), status_code=e.status_code)
+    except BookmarkError as e:
+        raise ILOException("BOOKMARK_FAILED", str(e), status_code=503)
+
+    if row is None:
+        raise ILOException(
+            "BOOKMARK_NOT_FOUND", "收藏不存在，可能已被取消。", status_code=404
+        )
+
+    return BookmarkUpdateResponse(
+        item_id=row["item_id"],
+        folder_id=row.get("folder_id"),
+        folder_name=row.get("folder_name"),
+        note=row.get("note"),
+        status=row.get("status") or "unread",
+    )
+
+
+# ==================== 收藏分类 ====================
+
+
+@router.get("/bookmark-folders", response_model=BookmarkFolderListResponse)
+async def get_my_bookmark_folders(user: CurrentUser) -> BookmarkFolderListResponse:
+    """收藏分类列表（含每类收藏数与未分类收藏数）"""
+    _ensure_db_available()
+    try:
+        data = await asyncio.to_thread(list_folders, user.id)
+    except BookmarkError as e:
+        raise ILOException("BOOKMARK_FOLDERS_FAILED", str(e), status_code=503)
+
+    return BookmarkFolderListResponse(
+        items=[BookmarkFolderItem(**item) for item in data["items"]],
+        count=data["count"],
+        total_bookmarks=data["total_bookmarks"],
+        uncategorized_count=data["uncategorized_count"],
+    )
+
+
+@router.post(
+    "/bookmark-folders",
+    response_model=BookmarkFolderItem,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_my_bookmark_folder(
+    data: BookmarkFolderCreateRequest, user: CurrentUser
+) -> BookmarkFolderItem:
+    """新建收藏分类"""
+    _ensure_db_available()
+    try:
+        folder = await asyncio.to_thread(create_folder, user.id, data.name)
+    except BookmarkInputError as e:
+        raise ILOException(e.code, str(e), status_code=e.status_code)
+    except BookmarkError as e:
+        raise ILOException("BOOKMARK_FOLDERS_FAILED", str(e), status_code=503)
+    return BookmarkFolderItem(**folder)
+
+
+@router.patch("/bookmark-folders/{folder_id}", response_model=BookmarkFolderItem)
+async def rename_my_bookmark_folder(
+    folder_id: str, data: BookmarkFolderUpdateRequest, user: CurrentUser
+) -> BookmarkFolderItem:
+    """重命名收藏分类"""
+    _ensure_db_available()
+    try:
+        folder = await asyncio.to_thread(rename_folder, user.id, folder_id, data.name)
+    except BookmarkInputError as e:
+        raise ILOException(e.code, str(e), status_code=e.status_code)
+    except BookmarkError as e:
+        raise ILOException("BOOKMARK_FOLDERS_FAILED", str(e), status_code=503)
+    return BookmarkFolderItem(**folder)
+
+
+@router.delete("/bookmark-folders/{folder_id}", response_model=SimpleMessageResponse)
+async def delete_my_bookmark_folder(
+    folder_id: str, user: CurrentUser
+) -> SimpleMessageResponse:
+    """删除收藏分类；其下的收藏移回未分类（不会删除收藏本身）"""
+    _ensure_db_available()
+    try:
+        moved = await asyncio.to_thread(delete_folder, user.id, folder_id)
+    except BookmarkInputError as e:
+        raise ILOException(e.code, str(e), status_code=e.status_code)
+    except BookmarkError as e:
+        raise ILOException("BOOKMARK_FOLDERS_FAILED", str(e), status_code=503)
+
+    message = (
+        f"分类已删除，其中 {moved} 条收藏已移回未分类。"
+        if moved
+        else "分类已删除。"
+    )
+    return SimpleMessageResponse(status="ok", message=message)
+
+
+# ==================== 兴趣 onboarding ====================
+
+# 最多可选几个方向：全选 8 个等于没有画像（质心趋近全库平均），且页面一屏放不下
+MAX_INTEREST_TOPICS = 6
+
+
+@router.get("/interests", response_model=InterestOptionsResponse)
+async def get_my_interests(user: CurrentUser) -> InterestOptionsResponse:
+    """可选兴趣方向 + 已选方向 + onboarding 状态（引导页数据源）
+
+    选项与文案来自后端受控词表（summary_spec.ONBOARDING_TOPICS），前端不维护名单；
+    每个方向的卡片数取自知识库真实聚合，知识库不可用时降级为 0，不影响选择。
+    """
+    from src.modules.discovery.summary_spec import (
+        CATEGORY_LABELS,
+        ONBOARDING_TOPICS,
+        TOPIC_DESCRIPTIONS,
+    )
+
+    selected = [str(t) for t in (getattr(user, "interest_topics", None) or []) if t]
+    counts: dict = {}
+    try:
+        from src.modules.discovery.tech_knowledge import get_knowledge_base
+
+        kb = await asyncio.to_thread(get_knowledge_base)
+        counts = await asyncio.to_thread(kb.category_counts)
+    except Exception as e:  # noqa: BLE001 - 计数只是展示信息，不阻断选择
+        logger.warning(f"[WARN] 兴趣方向计数获取失败: {e}")
+
+    options = [
+        InterestOption(
+            key=key,
+            label=CATEGORY_LABELS.get(key, key),
+            description=TOPIC_DESCRIPTIONS.get(key, ""),
+            count=int(counts.get(key, 0) or 0),
+        )
+        for key in ONBOARDING_TOPICS
+    ]
+    return InterestOptionsResponse(
+        options=options,
+        selected=selected,
+        onboarded=getattr(user, "onboarded_at", None) is not None,
+        max_topics=MAX_INTEREST_TOPICS,
+    )
+
+
+@router.put("/interests", response_model=InterestUpdateResponse)
+def update_my_interests(
+    data: InterestUpdateRequest, user: CurrentUser, db: DbSession
+) -> InterestUpdateResponse:
+    """保存兴趣方向（空数组 = 跳过引导）。
+
+    持久化到 users.interest_topics；onboarded_at 只在首次置位（之后重选不会重复计
+    引导）。画像无需手动清空：build_user_profile 的指纹里含主题组合，下一次请求
+    自动重算。
+    """
+    from src.modules.discovery.summary_spec import ONBOARDING_TOPICS
+
+    allowed = set(ONBOARDING_TOPICS)
+    unknown = [t for t in data.topics if (t or "").strip() not in allowed]
+    if unknown:
+        raise ILOException(
+            "INTEREST_TOPIC_UNKNOWN",
+            "包含不支持的兴趣方向。",
+            status_code=422,
+            detail={"unknown": unknown, "allowed": list(ONBOARDING_TOPICS)},
+        )
+
+    topics: List[str] = []
+    for raw_topic in data.topics:
+        key = (raw_topic or "").strip()
+        if key and key not in topics:
+            topics.append(key)
+    if len(topics) > MAX_INTEREST_TOPICS:
+        raise ILOException(
+            "TOO_MANY_INTERESTS",
+            f"最多选择 {MAX_INTEREST_TOPICS} 个方向。",
+            status_code=422,
+        )
+
+    user.interest_topics = topics
+    if getattr(user, "onboarded_at", None) is None:
+        user.onboarded_at = datetime.now(timezone.utc)
+    db.commit()
+
+    message = (
+        "已按你的兴趣生成个性化推荐。" if topics else "已跳过引导，首页会为你随机推荐。"
+    )
+    return InterestUpdateResponse(
+        topics=topics,
+        onboarded=True,
+        message=message,
+    )
 
 
 # ==================== 学习记录 ====================
@@ -333,7 +599,15 @@ async def export_my_data(request: Request, user: CurrentUser) -> Response:
         asyncio.to_thread(list_activities, user.id, limit=_EXPORT_ROW_LIMIT, offset=0),
     )
     bookmark_items = [
-        {"item_id": row["item_id"], "created_at": row["created_at"]} for row in bookmarks
+        {
+            "item_id": row["item_id"],
+            "created_at": row["created_at"],
+            "folder_id": row.get("folder_id"),
+            "folder_name": row.get("folder_name"),
+            "note": row.get("note"),
+            "status": row.get("status") or "unread",
+        }
+        for row in bookmarks
     ]
 
     # 每个会话的对话单独查一次（N+1）。这里保持 N 次查询而不改写成一条 IN 查询：

@@ -19,6 +19,11 @@ export type LearningStats = components['schemas']['LearningStats'];
 export type BookmarkItem = components['schemas']['BookmarkItem'];
 export type BookmarkListResponse = components['schemas']['BookmarkListResponse'];
 export type BookmarkMutationResponse = components['schemas']['BookmarkMutationResponse'];
+export type BookmarkFolderItem = components['schemas']['BookmarkFolderItem'];
+export type BookmarkFolderListResponse = components['schemas']['BookmarkFolderListResponse'];
+export type BookmarkUpdateRequest = components['schemas']['BookmarkUpdateRequest'];
+export type BookmarkUpdateResponse = components['schemas']['BookmarkUpdateResponse'];
+export type SimpleMessageResponse = components['schemas']['SimpleMessageResponse'];
 export type SessionItem = components['schemas']['SessionItem'];
 export type SessionListResponse = components['schemas']['SessionListResponse'];
 export type SessionDetailResponse = components['schemas']['SessionDetailResponse'];
@@ -26,6 +31,9 @@ export type SessionMessage = components['schemas']['SessionMessage'];
 export type ActivityItem = components['schemas']['ActivityItem'];
 export type ActivityListResponse = components['schemas']['ActivityListResponse'];
 export type DataExportResponse = components['schemas']['DataExportResponse'];
+export type InterestOption = components['schemas']['InterestOption'];
+export type InterestOptionsResponse = components['schemas']['InterestOptionsResponse'];
+export type InterestUpdateResponse = components['schemas']['InterestUpdateResponse'];
 
 /** 卡片收藏态一次拉全的条数（与后端 limit 上限一致） */
 const BOOKMARK_PAGE_SIZE = 200;
@@ -40,9 +48,11 @@ export const meKeys = {
   all: ['me'] as const,
   profile: () => [...meKeys.all, 'profile'] as const,
   bookmarks: () => [...meKeys.all, 'bookmarks'] as const,
+  bookmarkFolders: () => [...meKeys.all, 'bookmark-folders'] as const,
   sessions: (state?: string) => [...meKeys.all, 'sessions', state ?? 'all'] as const,
   session: (sessionId: string) => [...meKeys.all, 'session', sessionId] as const,
   activities: (actionType?: string) => [...meKeys.all, 'activities', actionType ?? 'all'] as const,
+  interests: () => [...meKeys.all, 'interests'] as const,
 };
 
 /** GET /me/profile —— 账号信息 + 汇总统计 */
@@ -56,8 +66,14 @@ export function fetchProfile(): Promise<MeProfileResponse> {
  * 返回 `items`（含卡片快照，供列表直接渲染）与 `item_ids`（全部收藏 id，
  * 供发现页一次性渲染所有卡片的收藏态，不必按卡片逐个查）。
  */
-export function fetchBookmarks(limit: number = BOOKMARK_PAGE_SIZE): Promise<BookmarkListResponse> {
-  return api.get<BookmarkListResponse>(`/me/bookmarks?limit=${limit}`);
+export function fetchBookmarks(
+  options: { limit?: number; folderId?: string; status?: string } = {},
+): Promise<BookmarkListResponse> {
+  const params = new URLSearchParams();
+  params.set('limit', String(options.limit ?? BOOKMARK_PAGE_SIZE));
+  if (options.folderId) params.set('folder_id', options.folderId);
+  if (options.status) params.set('status', options.status);
+  return api.get<BookmarkListResponse>(`/me/bookmarks?${params.toString()}`);
 }
 
 /** POST /me/bookmarks/{item_id} —— 幂等，重复收藏返回 changed=false */
@@ -68,6 +84,45 @@ export function addBookmark(itemId: string): Promise<BookmarkMutationResponse> {
 /** DELETE /me/bookmarks/{item_id} —— 幂等，没收藏过也返回成功 */
 export function removeBookmark(itemId: string): Promise<BookmarkMutationResponse> {
   return api.delete<BookmarkMutationResponse>(`/me/bookmarks/${encodeURIComponent(itemId)}`);
+}
+
+/** PATCH /me/bookmarks/{item_id} —— 只改显式传入的字段（folder_id: null 移回未分类） */
+export function updateBookmark(
+  itemId: string,
+  patch: BookmarkUpdateRequest,
+): Promise<BookmarkUpdateResponse> {
+  return api.patch<BookmarkUpdateResponse>(
+    `/me/bookmarks/${encodeURIComponent(itemId)}`,
+    patch,
+  );
+}
+
+/** GET /me/bookmark-folders —— 收藏分类列表（含每类数量与未分类数量） */
+export function fetchBookmarkFolders(): Promise<BookmarkFolderListResponse> {
+  return api.get<BookmarkFolderListResponse>('/me/bookmark-folders');
+}
+
+/** POST /me/bookmark-folders —— 新建收藏分类 */
+export function createBookmarkFolder(name: string): Promise<BookmarkFolderItem> {
+  return api.post<BookmarkFolderItem>('/me/bookmark-folders', { name });
+}
+
+/** PATCH /me/bookmark-folders/{folder_id} —— 重命名收藏分类 */
+export function renameBookmarkFolder(
+  folderId: string,
+  name: string,
+): Promise<BookmarkFolderItem> {
+  return api.patch<BookmarkFolderItem>(
+    `/me/bookmark-folders/${encodeURIComponent(folderId)}`,
+    { name },
+  );
+}
+
+/** DELETE /me/bookmark-folders/{folder_id} —— 删除分类（其下收藏移回未分类） */
+export function deleteBookmarkFolder(folderId: string): Promise<SimpleMessageResponse> {
+  return api.delete<SimpleMessageResponse>(
+    `/me/bookmark-folders/${encodeURIComponent(folderId)}`,
+  );
 }
 
 /**
@@ -111,6 +166,16 @@ export function fetchActivities(options: {
   if (options.offset) params.set('offset', String(options.offset));
   if (options.actionType) params.set('action_type', options.actionType);
   return api.get<ActivityListResponse>(`/me/activities?${params.toString()}`);
+}
+
+/** GET /me/interests —— 兴趣引导的可选方向 + 已选方向 + 引导状态 */
+export function fetchInterests(): Promise<InterestOptionsResponse> {
+  return api.get<InterestOptionsResponse>('/me/interests');
+}
+
+/** PUT /me/interests —— 保存兴趣方向（空数组表示跳过引导） */
+export function saveInterests(topics: string[]): Promise<InterestUpdateResponse> {
+  return api.put<InterestUpdateResponse>('/me/interests', { topics });
 }
 
 /**

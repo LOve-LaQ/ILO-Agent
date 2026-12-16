@@ -13,7 +13,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from loguru import logger
@@ -39,6 +39,59 @@ MAX_README_CHARS = 60000
 # raw CDN 兜底时的候选文件名（按常见程度排序）
 README_FILENAMES = ("README.md", "readme.md", "README.rst", "README.txt", "README.MD")
 
+# 中文 README 候选文件名（按常见程度排序）。
+# 中文优先策略：抓到中文版就把中文存为原文快照，英文只作为「没有中文版」时的兜底。
+# 这些名字在仓库间并不统一（实测同名仓库有 README_CN.md / README.zh-CN.md / README.zh.md），
+# 所以必须先按候选名探测；raw CDN 的 404 不计入 GitHub API 配额，适合逐名试探。
+CHINESE_README_FILENAMES = (
+    "README_CN.md",
+    "README.zh-CN.md",
+    "README_zh-CN.md",
+    "README.zh.md",
+    "README_zh.md",
+    "README-cn.md",
+    "README.zh-Hans.md",
+    "README_ZH.md",
+)
+
+# 从英文 README 的链接/HTML href 里找中文版文件名（覆盖非常见命名，如 docs/README_zh.md）
+_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(\s*<?([^)\s>]+?\.md)(?:#[^)\s>]*)?\s*>?(?:\s+[\"'][^\"']*[\"'])?\s*\)", re.I)
+_HTML_HREF_RE = re.compile(r"""href\s*=\s*["']([^"']+?\.md)(?:#[^"']*)?["']""", re.I)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _is_chinese_readme_path(path: str) -> bool:
+    """判断一个相对路径是不是中文 README（只看文件名，不认外部 URL）"""
+    name = path.rsplit("/", 1)[-1].lower()
+    if "readme" not in name or not name.endswith(".md"):
+        return False
+    stem = name[:-3]
+    if any(token in stem for token in ("zh", "cn", "chinese")):
+        return True
+    return bool(_CJK_RE.search(stem))
+
+
+def chinese_readme_links(content: str) -> List[str]:
+    """从英文 README 文本中提取指向中文 README 的相对路径（按出现顺序去重）
+
+    英文 README 顶部常有 `[简体中文](README_CN.md)` 这类语言切换链接，里面写的
+    文件名就是仓库真实使用的那个 —— 比我们的候选名单更准。只收相对路径，
+    外部链接、锚点和英文 README 自身都跳过。
+    """
+    found: List[str] = []
+    text = content or ""
+    for pattern in (_MD_LINK_RE, _HTML_HREF_RE):
+        for match in pattern.finditer(text):
+            raw = match.group(1).strip().strip("<>")
+            if not raw or raw.startswith(("#", "//", "http://", "https://", "mailto:")):
+                continue
+            if raw.startswith("./"):
+                raw = raw[2:]
+            if not _is_chinese_readme_path(raw) or raw in found:
+                continue
+            found.append(raw)
+    return found
+
 
 def github_headers() -> Dict[str, str]:
     """构造 GitHub 请求头。
@@ -56,6 +109,20 @@ def github_headers() -> Dict[str, str]:
     return headers
 
 
+# GitHub 保留的一级路径：它们后面跟的不是仓库名。
+# 不排除的话 `github.com/topics/ai` 会被解析成 `topics/ai`，然后去请求
+# `/repos/topics/ai/readme` 换一个 404 —— 既浪费配额，又让富化的失败率
+# 永远不归零。一个常亮的指标等于没有指标。
+_RESERVED_OWNERS = frozenset(
+    {
+        "topics", "orgs", "settings", "marketplace", "sponsors", "features",
+        "about", "pricing", "login", "join", "explore", "trending",
+        "collections", "search", "notifications", "new", "apps", "codespaces",
+        "dashboard", "site", "security", "enterprise", "readme", "stars",
+    }
+)
+
+
 def repo_full_name(url: Optional[str]) -> Optional[str]:
     """从 GitHub 仓库链接解析出 owner/repo，用于拼 README 接口路径"""
     if not url:
@@ -66,6 +133,8 @@ def repo_full_name(url: Optional[str]) -> Optional[str]:
     parts = [segment for segment in (parsed.path or "").split("/") if segment]
     if len(parts) < 2:
         return None
+    if parts[0].lower() in _RESERVED_OWNERS:
+        return None
     return f"{parts[0]}/{parts[1]}"
 
 
@@ -73,8 +142,13 @@ class GitHubFetcher:
     """GitHub 热门仓库抓取器"""
 
     def __init__(self):
+        # follow_redirects 必须开：仓库改名 / 转 owner 之后，/repos/{old}/readme
+        # 会先回 301。默认不跟随会把「仓库还在，只是改了名」判成抓取失败 ——
+        # 回填时实测 120 条「无 README」里有相当一部分正是 301。
         self.httpx_client = httpx.AsyncClient(
-            timeout=settings.fetch_timeout, headers=github_headers()
+            timeout=settings.fetch_timeout,
+            headers=github_headers(),
+            follow_redirects=True,
         )
 
     async def fetch_trending_repos(self, limit: int = 50, since_days: int = 7) -> List[Dict[str, Any]]:
@@ -166,6 +240,17 @@ async def _readme_via_api(full_name: str, client: httpx.AsyncClient) -> Optional
         retry_on=RETRY_ON_NETWORK,
         label="github_readme",
     )
+    # 仓库改名 / 转到别的 owner 后，旧路径回 301，location 指向
+    # `https://api.github.com/repositories/<id>/readme`（终态，不会再跳）。
+    # 这里手动跟一次而不是只依赖 client 的 follow_redirects：调用方有四类
+    # （GitHubFetcher / fetch_readme_standalone / attach_readmes / 回填脚本），
+    # 少配一处的表现就是「仓库明明在、README 也有，却判成没有」——
+    # 回填时就真的漏配过一次，120 条被误报。
+    if resp.status_code in (301, 302, 307, 308):
+        location = resp.headers.get("location")
+        if not location:
+            return None
+        resp = await client.get(location, headers=github_headers())
     if resp.status_code != 200:
         return None
     data = resp.json()
@@ -186,13 +271,23 @@ async def _readme_via_api(full_name: str, client: httpx.AsyncClient) -> Optional
 
 
 async def _readme_via_raw(full_name: str, client: httpx.AsyncClient) -> Optional[Dict[str, Any]]:
-    """raw CDN 兜底：不占 API 配额，但拿不到 sha（只知文件名）"""
+    """raw CDN 兜底：不占 API 配额，但拿不到 sha（只知文件名）
+
+    【为什么网络异常要 return 而不是 continue】候选文件名（README.md / readme.md /
+    README.rst …）在**同一台主机**上，连不上 raw CDN 时换个名字照样连不上。原先的
+    `continue` 会把一次网络故障乘以候选文件数：实测容器出不了 raw.githubusercontent.com
+    时，一条记录的兜底要空转 5 × 25s = 125s，一批一千条的回填直接卡死，采集阶段的
+    富化也会被拖到超时。404 才代表「这个文件名不存在」，那才是该换名字继续试的场景。
+    """
     for filename in README_FILENAMES:
         url = GITHUB_RAW_README_URL.format(full_name=full_name, path=filename)
         try:
             resp = await client.get(url)
-        except Exception:  # noqa: BLE001 - 换下一个候选名继续试
-            continue
+        except Exception as exc:  # noqa: BLE001 - 主机级故障，换文件名没有意义
+            logger.debug(
+                f"raw CDN 不可达（{type(exc).__name__}），放弃兜底: {full_name}"
+            )
+            return None
         if resp.status_code != 200:
             continue
         content = resp.text
@@ -210,14 +305,88 @@ async def _readme_via_raw(full_name: str, client: httpx.AsyncClient) -> Optional
     return None
 
 
+def _finalize_readme(result: Dict[str, Any]) -> Dict[str, Any]:
+    """截断 + 补 meta：所有抓取路径（中文/英文、API/raw）共用同一套收尾"""
+    content, truncated = _truncate_readme(result["content"])
+    result["content"] = content
+    result["meta"]["truncated"] = truncated
+    result["meta"]["fetched_at"] = datetime.now(timezone.utc).isoformat()
+    result["meta"].setdefault("lang", "en")
+    return result
+
+
+async def fetch_chinese_readme(
+    full_name: str,
+    client: httpx.AsyncClient,
+    hints: Optional[List[str]] = None,
+    include_defaults: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """尝试抓仓库的中文 README，返回 {content, meta}；没有就返回 None。
+
+    探测顺序：先试调用方给的 hints（从英文 README 链接里解析出的真实文件名），
+    再试常见候选名。raw CDN 的 404 不计 API 配额，所以逐名 GET 即可。
+
+    网络异常（连不上 raw CDN）立刻放弃，不再换名重试 —— 同一台主机上的候选文件名
+    共享同一个网络故障，继续重试只会把超时乘以候选数（与 `_readme_via_raw` 同理）。
+    """
+    candidates: List[str] = []
+    probe_paths = list(hints or ()) + list(
+        CHINESE_README_FILENAMES if include_defaults else ()
+    )
+    for path in probe_paths:
+        if path not in candidates:
+            candidates.append(path)
+
+    for path in candidates:
+        url = GITHUB_RAW_README_URL.format(
+            full_name=full_name, path=quote(path, safe="/")
+        )
+        try:
+            resp = await client.get(url)
+        except Exception as exc:  # noqa: BLE001 - 主机级故障，放弃中文探测
+            logger.debug(
+                f"中文 README 探测中止（{type(exc).__name__}），跳过: {full_name}"
+            )
+            return None
+        if resp.status_code != 200:
+            continue
+        # 防御：代理/网关的 HTML 错误页也可能回 200，不能当 README 存进快照。
+        # raw.githubusercontent.com 对 Markdown 返回 text/plain; charset=utf-8。
+        content_type = (resp.headers.get("content-type") or "").lower()
+        if content_type and not any(
+            token in content_type for token in ("text/plain", "text/markdown")
+        ):
+            continue
+        content = resp.text
+        if not content.strip():
+            continue
+        return {
+            "content": content,
+            "meta": {
+                "path": path,
+                "sha": None,
+                "size": len(resp.content),
+                "source": "raw-cdn",
+                "lang": "zh",
+            },
+        }
+    return None
+
+
 async def fetch_readme(full_name: str, client: httpx.AsyncClient) -> Optional[Dict[str, Any]]:
     """拉取仓库 README 快照，返回 {content, meta}；失败返回 None。
 
-    主路径走官方 API（带 token 时额度 5000/h），API 不可用（限流 / 5xx / 网络异常）
-    时降级到 raw CDN —— 「阅读原文」不该因为 token 失效而整体不可用。
+    中文优先策略：
+    1. 先用 raw CDN 探测中文 README，命中就直接返回（meta.lang=zh，path 为实际文件名）；
+    2. 没有中文版时走原有英文链路：官方 API（带 blob sha）→ raw CDN 兜底；
+    3. 英文 README 里若链到了候选名单之外的中文文件名，按链接再试一次。
 
     只吞异常不抛：「先读原文」是锦上添花，绝不能连累卡片本身入库。
     """
+    zh = await fetch_chinese_readme(full_name, client)
+    if zh is not None:
+        return _finalize_readme(zh)
+
     for strategy in (_readme_via_api, _readme_via_raw):
         try:
             result = await strategy(full_name, client)
@@ -226,18 +395,24 @@ async def fetch_readme(full_name: str, client: httpx.AsyncClient) -> Optional[Di
             continue
         if not result:
             continue
-        content, truncated = _truncate_readme(result["content"])
-        result["content"] = content
-        result["meta"]["truncated"] = truncated
-        result["meta"]["fetched_at"] = datetime.now(timezone.utc).isoformat()
-        return result
+        # 英文 README 顶部的语言切换链接可能指向非常见命名的中文版（如 docs/README_zh.md）
+        hints = chinese_readme_links(result["content"])
+        if hints:
+            zh = await fetch_chinese_readme(
+                full_name, client, hints=hints, include_defaults=False
+            )
+            if zh is not None:
+                return _finalize_readme(zh)
+        return _finalize_readme(result)
     return None
 
 
 async def fetch_readme_standalone(full_name: str) -> Optional[Dict[str, Any]]:
     """自建客户端的 README 抓取：按需补抓路径不需要持有 GitHubFetcher 实例"""
     async with httpx.AsyncClient(
-        timeout=settings.fetch_timeout, headers=github_headers()
+        timeout=settings.fetch_timeout,
+        headers=github_headers(),
+        follow_redirects=True,
     ) as client:
         return await fetch_readme(full_name, client)
 
@@ -260,13 +435,24 @@ async def attach_readmes(items: List[Dict[str, Any]], concurrency: int = 4) -> L
     if not targets:
         return items
 
+    # 私有标记：告诉 collect_items「这张卡确实尝试过抓 README」，让它按这个算分母。
+    # 不加标记就只能按 `type == repo` 反推，而解析不出 owner/repo 的卡片（比如
+    # 指向 github.com/topics/... 的链接）会被算成「抓失败了」，把统计值搞脏。
+    # collect_items 统计完会立刻 pop，既不会进 collection_records，也不会进 Qdrant payload。
+    for item in targets:
+        item["_readme_target"] = True
+
     semaphore = asyncio.Semaphore(max(1, concurrency))
+    filled = 0
 
     async with httpx.AsyncClient(
-        timeout=settings.fetch_timeout, headers=github_headers()
+        timeout=settings.fetch_timeout,
+        headers=github_headers(),
+        follow_redirects=True,
     ) as client:
 
         async def _enrich(item: Dict[str, Any]) -> None:
+            nonlocal filled
             full_name = repo_full_name(item.get("source_url") or item.get("link"))
             if not full_name:
                 return
@@ -277,8 +463,23 @@ async def attach_readmes(items: List[Dict[str, Any]], concurrency: int = 4) -> L
             # 私有字段：Qdrant payload 会显式排除（见 tech_knowledge），只进 PostgreSQL
             item["raw_content"] = result["content"]
             item["content_meta"] = result["meta"]
+            filled += 1
 
         await asyncio.gather(*(_enrich(item) for item in targets), return_exceptions=True)
+
+    # 【为什么必须打这一行】富化是「锦上添花」，它的失败被刻意设计成不影响采集 ——
+    # `fetch_readme` 吞掉所有异常返回 None，gather 又带 return_exceptions。
+    # 不汇总的话，「50 张新卡一张 README 都没抓到」和「50 张全抓到了」在日志与批次
+    # 状态里长得一模一样（都是 succeeded），直到用户点开卡片看见「展示采集时的原始简介」。
+    # 全部失败几乎只有两种原因：容器出不了网（代理端口变了）或 token 额度耗尽，
+    # 所以这里必须是 ERROR 且把排查方向直接写出来。
+    if filled == 0:
+        logger.error(
+            f"❌ README 富化全部失败（0/{len(targets)}）：检查容器出网代理 "
+            f"（项目根 .env 的 ILO_HTTP_PROXY）与 GITHUB_TOKEN 是否有效"
+        )
+    else:
+        logger.info(f"README 富化完成：{filled}/{len(targets)} 张卡片已抓取原文快照")
 
     return items
 

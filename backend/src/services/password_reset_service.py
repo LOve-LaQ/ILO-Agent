@@ -15,7 +15,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session as OrmSession
 
 from src.core.config import settings
@@ -114,4 +114,36 @@ def resolve_token(
     return row, user
 
 
-__all__ = ["REUSE_WINDOW_SECONDS", "TOKEN_BYTES", "issue_token", "resolve_token"]
+def consume_token(db: OrmSession, token: Optional[str]) -> bool:
+    """原子核销令牌：只有第一个把 `used_at` 从 NULL 改成当前时间的请求返回 True。
+
+    `resolve_token` 的普通 select 只用于「读 + 密码策略校验」，它和随后写
+    `used_at` 之间有一段窗口 —— 两个并发请求都能读到未使用、都通过校验，各自
+    改自己的密码再 commit，最终密码取决于提交顺序，且都返回 200。这里把核销
+    收敛为**一条带条件的 UPDATE**：数据库层面 `WHERE used_at IS NULL` 只会被一个
+    事务匹配到（rowcount=1），后到者 rowcount=0，据此拒绝。这样「一次性」才是
+    真正的一次性，而不是靠应用层读-改-写的侥幸。
+
+    注意：本函数只核销，不 commit —— 由路由把「写 used_at + 写新密码」放进同一
+    个事务，一旦中途失败整笔回滚，令牌仍可用（不会因为一次失败请求而作废）。
+    """
+    if not token:
+        return False
+    result = db.execute(
+        update(PasswordResetToken)
+        .where(
+            PasswordResetToken.token_hash == _hash(token),
+            PasswordResetToken.used_at.is_(None),
+        )
+        .values(used_at=_now())
+    )
+    return result.rowcount == 1
+
+
+__all__ = [
+    "REUSE_WINDOW_SECONDS",
+    "TOKEN_BYTES",
+    "consume_token",
+    "issue_token",
+    "resolve_token",
+]

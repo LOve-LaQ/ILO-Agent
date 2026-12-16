@@ -12,16 +12,26 @@ export type FeatureFlagItem = components['schemas']['FeatureFlagItem'];
 export type FeatureFlagListResponse = components['schemas']['FeatureFlagListResponse'];
 export type AdminUserItem = components['schemas']['AdminUserItem'];
 export type AdminUserListResponse = components['schemas']['AdminUserListResponse'];
+export type SimpleMessageResponse = components['schemas']['SimpleMessageResponse'];
 export type LlmUsageResponse = components['schemas']['LlmUsageResponse'];
 export type DailyCostPoint = components['schemas']['DailyCostPoint'];
 export type PurposeCostItem = components['schemas']['PurposeCostItem'];
 export type CostForecast = components['schemas']['CostForecast'];
+export type ProxyDiagnosticResult = components['schemas']['ProxyDiagnosticResponse'];
+export type ProxyCandidate = components['schemas']['ProxyCandidate'];
+export type ProxyHistoryItem = components['schemas']['ProxyHistoryItem'];
+export type ProxyHistoryListResponse = components['schemas']['ProxyHistoryListResponse'];
+export type AdminCardItem = components['schemas']['AdminCardItem'];
+export type AdminCardListResponse = components['schemas']['AdminCardListResponse'];
+export type AdminCardUpdateRequest = components['schemas']['AdminCardUpdateRequest'];
 
 export const adminKeys = {
   all: ['admin'] as const,
   features: () => ['admin', 'features'] as const,
   users: (search: string) => ['admin', 'users', search] as const,
+  cards: (search: string) => ['admin', 'cards', search] as const,
   llmUsage: (days: number) => ['admin', 'llm-usage', days] as const,
+  proxyHistory: () => ['admin', 'proxy-history'] as const,
 };
 
 /** GET /admin/features —— 全部功能开关（含代码默认值） */
@@ -45,6 +55,26 @@ export function updateUserRole(userId: string, role: string): Promise<AdminUserI
   return api.patch<AdminUserItem>(`/admin/users/${encodeURIComponent(userId)}/role`, { role });
 }
 
+/** DELETE /admin/users/{id} —— 删除账号（立即清除个人数据并匿名化，不可恢复） */
+export function deleteAdminUser(userId: string): Promise<SimpleMessageResponse> {
+  return api.delete<SimpleMessageResponse>(`/admin/users/${encodeURIComponent(userId)}`);
+}
+
+/** GET /admin/cards —— 卡片列表（含已下架；按标题 / 摘要 / id 搜索） */
+export function fetchAdminCards(search: string): Promise<AdminCardListResponse> {
+  const params = new URLSearchParams({ limit: '30' });
+  if (search.trim()) params.set('search', search.trim());
+  return api.get<AdminCardListResponse>(`/admin/cards?${params.toString()}`);
+}
+
+/** PATCH /admin/cards/{id} —— 下架 / 置顶 / 手动改写摘要（只改传了的字段） */
+export function updateAdminCard(
+  itemId: string,
+  patch: AdminCardUpdateRequest,
+): Promise<AdminCardItem> {
+  return api.patch<AdminCardItem>(`/admin/cards/${encodeURIComponent(itemId)}`, patch);
+}
+
 /**
  * GET /admin/llm/usage —— 成本面板
  *
@@ -53,4 +83,19 @@ export function updateUserRole(userId: string, role: string): Promise<AdminUserI
  */
 export function fetchLlmUsage(days: number): Promise<LlmUsageResponse> {
   return api.get<LlmUsageResponse>(`/admin/llm/usage?days=${days}`);
+}
+
+/**
+ * POST /admin/diagnostics/proxy —— 立刻跑一次出网代理自检
+ *
+ * 用 POST 是因为它有副作用（写历史、落日志）且结果随时间变化：一个「看起来
+ * 只是查询」的接口被浏览器或中间层缓存，是运维面板最经典的故障来源。
+ */
+export function runProxyDiagnostic(): Promise<ProxyDiagnosticResult> {
+  return api.post<ProxyDiagnosticResult>('/admin/diagnostics/proxy');
+}
+
+/** GET /admin/diagnostics/proxy/history —— 最近几次自检（最新在前） */
+export function fetchProxyHistory(limit = 10): Promise<ProxyHistoryListResponse> {
+  return api.get<ProxyHistoryListResponse>(`/admin/diagnostics/proxy/history?limit=${limit}`);
 }

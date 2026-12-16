@@ -18,6 +18,7 @@ from sqlalchemy import delete, select
 from src.core.db import get_session_factory, is_database_configured
 from src.models.feature_flag import FeatureFlag
 from src.models.user import User
+from tests._auth_helpers import register_and_login
 from src.services.feature_flags import FLAG_DEFINITIONS
 
 pytestmark = pytest.mark.skipif(
@@ -47,9 +48,7 @@ def _hdr(access_token: str) -> dict:
 
 
 def _register(client) -> dict:
-    resp = client.post("/api/v1/auth/register", json=_payload())
-    assert resp.status_code == 201, resp.text
-    return resp.json()
+    return register_and_login(client, _payload())
 
 
 def _promote(email: str, role: str = "admin") -> None:

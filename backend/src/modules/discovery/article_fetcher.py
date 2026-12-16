@@ -5,9 +5,10 @@
 - Lobsters
 - dev.to
 - Stack Overflow
+- AI 实验室 / 模型公司官方博客与论文（OpenAI、Anthropic、DeepMind、arXiv 等）
 
 数据流:
-[多平台 API] -> [ArticleFetcher] -> [通义千问中文摘要] -> [Qdrant 知识库 type=article]
+[多平台 API + 官方 RSS] -> [ArticleFetcher] -> [通义千问中文摘要] -> [Qdrant 知识库 type=article]
 """
 
 import asyncio
@@ -66,14 +67,36 @@ class ArticleFetcher:
             label="article_fetch",
         )
 
-    async def fetch_articles(self, per_platform: int = 10, time_range: str = "day") -> List[Dict[str, Any]]:
-        """并发抓取各平台热门文章，time_range: day/week/month"""
+    async def fetch_articles(
+        self,
+        per_platform: int = 10,
+        time_range: str = "day",
+        lab_per_feed: int = 3,
+        hf_papers: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """并发抓取各平台热门文章，time_range: day/week/month
+
+        lab_per_feed 控制每个官方 feed 取几条；传 0 可关闭实验室源
+        （省 LLM 摘要开销），定时任务与手动抓取都走这个默认值。
+        hf_papers 控制 Hugging Face 每日论文取几条；传 0 可关闭。
+        """
+        # 惰性 import：lab_blog_fetcher / hf_papers_fetcher 与本模块共用同一套
+        # 溯源字段契约，放在函数内可避免模块互相 import。
+        from src.modules.discovery.hf_papers_fetcher import HFPaperFetcher
+        from src.modules.discovery.lab_blog_fetcher import LabBlogFetcher
+
         tasks = [
             self._hn(per_platform, time_range),
             self._lobsters(per_platform),
             self._devto(per_platform, time_range),
             self._stackoverflow(per_platform, time_range),
         ]
+        if lab_per_feed > 0:
+            tasks.append(
+                LabBlogFetcher(self.client, per_feed=lab_per_feed).fetch()
+            )
+        if hf_papers > 0:
+            tasks.append(HFPaperFetcher(self.client, per_day=hf_papers).fetch())
         results = await asyncio.gather(*tasks, return_exceptions=True)
         items = []
         for r in results:

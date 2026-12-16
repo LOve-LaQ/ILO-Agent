@@ -1,0 +1,73 @@
+name: Eval Gate
+
+# 输出质量门禁：跑 `pytest -m eval`，真实调用 LLM judge（会花钱）。
+#
+# 触发策略（刻意的，不是偷懒）：
+# - pull_request：只在 **目标分支是 main 且来源是同一仓库** 时跑。fork PR 拿不到 secrets，
+#   judge 会 skip —— 与其静默 skip 让人误以为「评测通过」，不如干脆不启动这个 job。
+# - push main：合并后复跑一次，作为最终防线（防止绕过 PR 直接推）。
+# - workflow_dispatch：手动跑，改完 prompt 想立刻验证时用。
+# - schedule：每天 UTC 03:00 跑一次。judge 用的模型是外部服务，模型本身可能悄悄升级
+#   导致输出漂移；定期跑能发现「代码没动但分数掉了」。
+#
+# 无 DEEPSEEK_API_KEY 时整个 job 被 skip（见 job 级 if），不会把「没配密钥」误报成
+# 「评测通过」或「评测失败」。配置：Settings → Secrets → DEEPSEEK_API_KEY。
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  eval-gate:
+    name: LLM output quality gate
+    runs-on: ubuntu-latest
+    # 只在仓库内 PR / push / 手动 / 定时触发时跑；fork PR 的 secrets 不可用，直接跳过。
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Check judge credential
+        id: creds
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          if [ -z "$DEEPSEEK_API_KEY" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::DEEPSEEK_API_KEY 未配置，评测门禁将跳过（不是通过）。"
+          else
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run eval gate
+        if: steps.creds.outputs.available == 'true'
+        env:
+          # 裁判走 DeepSeek（与生成侧通义千问不同源，避免自偏好偏差）。
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          # 生成侧可用真实通义千问；未配置时 runner 自动回退 DeepSeek，评测仍成立。
+          ALIYUN_API_KEY: ${{ secrets.ALIYUN_API_KEY }}
+          ENVIRONMENT: development
+        run: python -m pytest -m eval -v

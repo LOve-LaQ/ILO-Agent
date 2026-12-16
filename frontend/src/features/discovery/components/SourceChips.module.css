@@ -1,0 +1,181 @@
+/* ============ 来源筛选框 ============ */
+/* 来源数量随 LAB_FEEDS 增长（现在 21 个），横向排不下是常态：
+   做成一个可横向滑动的框，溢出不换行、不压缩标题区高度。
+   换行会让工具栏长高两三行，卡片首屏被顶下去一大截。 */
+.box {
+  flex-basis: 100%;
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+
+.scroller {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  /* 纵向留白给胶囊的边框与聚焦环，横向 5px 避免首尾贴边 */
+  padding: 5px;
+  border-radius: 10px;
+  /* 隐藏原生滚动条：右侧箭头与渐隐已经承担「还能往右滑」的提示，
+     再多一条灰条会把这一行压得很重 */
+  scrollbar-width: none;
+  /* 触控板横滑到底时不要把整页触发成「返回上一页」 */
+  overscroll-behavior-x: contain;
+}
+
+.scroller::-webkit-scrollbar {
+  display: none;
+}
+
+/* 键盘可达：聚焦后左右键即可原生滚动 */
+.scroller:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: -2px;
+}
+
+.list {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  /* max-content：不换行、不被 flex 压缩，滚动宽度才等于真实内容宽度 */
+  width: max-content;
+}
+
+/* ---- 左右翻页按钮 ---- */
+/* 绝对定位 + 渐变底色：既给出「还有更多」的视觉渐隐，又不吃布局宽度。
+   若让箭头占位，箭头出现/消失会让可滚动宽度跟着变，边界处容易来回抖动。 */
+.nav {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  width: 52px;
+  display: flex;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+}
+
+.navPrev {
+  left: 0;
+  justify-content: flex-start;
+  padding-left: 3px;
+  border-radius: 12px 0 0 12px;
+  /* 实心区到 55% 再开始透，被截断的胶囊是「渐隐」而不是「一刀切」 */
+  background: linear-gradient(to right, var(--surface) 55%, rgba(255, 255, 255, 0));
+}
+
+.navNext {
+  right: 0;
+  justify-content: flex-end;
+  padding-right: 3px;
+  border-radius: 0 12px 12px 0;
+  background: linear-gradient(to left, var(--surface) 55%, rgba(255, 255, 255, 0));
+}
+
+/* 圆形小按钮压住渐隐区：比裸箭头更像可点的东西，也不容易被误认成省略号 */
+.navGlyph {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  font-size: 15px;
+  line-height: 1;
+  color: var(--text-2);
+  transition: border-color 0.15s, color 0.15s;
+}
+
+.nav:hover .navGlyph {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+/* ---- 胶囊 ---- */
+.chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  padding: 3px 10px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: transparent;
+  transition: all 0.15s;
+  cursor: pointer;
+}
+
+.chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.chipOn {
+  background: var(--brand-weak);
+  border-color: var(--brand);
+  color: var(--brand-strong);
+}
+
+.chipCount {
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.chipOn .chipCount {
+  color: var(--brand);
+}
+
+/* 触屏没有 hover，箭头没有任何意义，反而挡住两端的胶囊；
+   手指横滑 + 系统自带的滚动指示已经足够，边缘用渐隐提示「还有」 */
+@media (hover: none) {
+  .nav {
+    display: none;
+  }
+
+  /* 只在真有溢出的那一侧渐隐：滚到末尾时右侧不该还留一圈灰影 */
+  .fadeStart {
+    mask-image: linear-gradient(to left, #000 calc(100% - 26px), transparent);
+    -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 26px), transparent);
+  }
+
+  .fadeEnd {
+    mask-image: linear-gradient(to right, #000 calc(100% - 26px), transparent);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 26px), transparent);
+  }
+
+  .fadeBoth {
+    mask-image: linear-gradient(
+      to right,
+      transparent,
+      #000 26px,
+      #000 calc(100% - 26px),
+      transparent
+    );
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent,
+      #000 26px,
+      #000 calc(100% - 26px),
+      transparent
+    );
+  }
+}

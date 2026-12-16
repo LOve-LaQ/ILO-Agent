@@ -57,6 +57,11 @@ interface DiscoveryState {
   activeView: HomeView;
   /** 文章视图的时间范围（仅影响 refresh-articles） */
   timeRange: TimeRange;
+  /**
+   * 文章视图的来源筛选（`source_platform` 键，如 lab_openai）。
+   * 空数组 = 全部来源；多选是硬约束（后端过滤），不是排序权重。
+   */
+  articleSources: string[];
   /** 榜单窗口。与文章的时间胶囊分开存：两者语义不同（一个决定抓取范围，
    *  一个只是展示口径），共用一个字段迟早会互相污染 */
   rankingWindow: RankingWindow;
@@ -71,6 +76,9 @@ interface DiscoveryState {
   counts: Partial<Record<CardTab, number>>;
   setActiveView: (view: HomeView) => void;
   setTimeRange: (range: TimeRange) => void;
+  /** 勾选/取消一个来源；前端不限制上限，超量由后端 422 兜住并提示 */
+  toggleArticleSource: (key: string) => void;
+  clearArticleSources: () => void;
   setRankingWindow: (window: RankingWindow) => void;
   setRankingLanguage: (language: string) => void;
   setSearchKeyword: (keyword: string) => void;
@@ -83,6 +91,7 @@ interface DiscoveryState {
 export const useDiscoveryStore = create<DiscoveryState>((set) => ({
   activeView: initialView(),
   timeRange: 'day',
+  articleSources: [],
   rankingWindow: 'week',
   rankingLanguage: 'all',
   searchKeyword: initialKeyword(),
@@ -95,6 +104,17 @@ export const useDiscoveryStore = create<DiscoveryState>((set) => ({
     set((state) => (state.activeView === view ? state : { activeView: view })),
 
   setTimeRange: (range) => set((state) => (state.timeRange === range ? state : { timeRange: range })),
+
+  toggleArticleSource: (key) =>
+    set((state) => {
+      const next = state.articleSources.includes(key)
+        ? state.articleSources.filter((item) => item !== key)
+        : [...state.articleSources, key];
+      return { articleSources: next };
+    }),
+
+  clearArticleSources: () =>
+    set((state) => (state.articleSources.length === 0 ? state : { articleSources: [] })),
 
   setRankingWindow: (window) =>
     set((state) => (state.rankingWindow === window ? state : { rankingWindow: window })),

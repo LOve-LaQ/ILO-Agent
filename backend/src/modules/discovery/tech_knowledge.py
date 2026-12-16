@@ -56,6 +56,41 @@ _kb = None
 # 而且被丢弃的实例各自持有一份连接池。双重检查 + 锁把构造收敛成一次。
 _kb_lock = threading.Lock()
 
+# 来源聚合的缓存时长：筛选条是进页即用的展示数据，60s 内的偏差看不出来
+SOURCE_CACHE_TTL = 60.0
+
+
+def _card_filter(
+    item_type: str = None,
+    sources: List[str] = None,
+    *,
+    include_hidden: bool = False,
+) -> Optional[Filter]:
+    """构造「type + 来源平台 + 下架态」过滤条件，条件都可缺省。
+
+    `source_platform` 是抓取层就写进 payload 的溯源字段（lab_* / hackernews /
+    lobsters / devto / stackoverflow / hf_papers），所以按来源筛选**不需要给历史数据
+    回填**，也不需要新增字段 —— 老卡片天然带这个键。
+
+    下架（管理员设置 `hidden=true`）的卡片默认从所有对外读接口排除：Qdrant 对
+    缺失字段的 MatchValue 判定为「不匹配」，`must_not` 因此天然放行没有 hidden
+    键的历史卡片，不需要回填。
+    """
+    must = []
+    if item_type:
+        must.append(FieldCondition(key="type", match=MatchValue(value=item_type)))
+    if sources:
+        must.append(
+            FieldCondition(key="source_platform", match=MatchAny(any=list(sources)))
+        )
+    must_not = []
+    if not include_hidden:
+        must_not.append(FieldCondition(key="hidden", match=MatchValue(value=True)))
+    if not must and not must_not:
+        return None
+    return Filter(must=must or None, must_not=must_not or None)
+
+
 
 def get_knowledge_base():
     """获取知识库单例（线程安全）
@@ -94,6 +129,14 @@ class TechKnowledgeBase:
         # 池里装的是 numpy 行归一化矩阵，写操作（upsert）会让它整体失效。
         self._pool_cache: Dict[str, Any] = {}
         self._pool_lock = threading.Lock()
+        # 来源计数缓存：文章 tab 的筛选条每次进页都要这一份聚合，
+        # 全量 scroll 一次 ~200ms，缓存 60s 足够（新抓取会显式作废，见 upsert）
+        self._source_cache: Dict[str, Any] = {}
+        self._source_lock = threading.Lock()
+        # 主题向量缓存：onboarding 选兴趣方向后要取「该分类下若干卡片的向量」，
+        # 每次请求都 scroll 会白白拖慢首页；写操作后作废。
+        self._topic_cache: Dict[str, Any] = {}
+        self._topic_lock = threading.Lock()
 
     def _init_collection(self):
         names = [c.name for c in self.qdrant.get_collections().collections]
@@ -194,6 +237,11 @@ class TechKnowledgeBase:
         # 任何一步失败，就会出现「A 的向量配 B 的卡片」—— 这是静默的错推荐，
         # 比多付一次 scroll 严重得多。
         self.invalidate_candidate_pool()
+        # 新卡片也会改变来源计数，筛选条要能立刻看到新公司
+        with self._source_lock:
+            self._source_cache.clear()
+        with self._topic_lock:
+            self._topic_cache.clear()
 
     def invalidate_candidate_pool(self) -> None:
         """让候选池缓存失效（写操作后调用）"""
@@ -202,15 +250,16 @@ class TechKnowledgeBase:
 
     # ==================== 读取 ====================
 
-    def count(self, item_type: str = None) -> int:
-        """知识库卡片总数（可按 type 过滤：repo/article）"""
+    def count(self, item_type: str = None, sources: List[str] = None) -> int:
+        """知识库卡片总数（可按 type / 来源平台过滤）
+
+        `sources` 与 `sample` 同一套语义：筛完的 total 才是筛选态下真实的
+        可翻页条数，否则前端会显示「共 300 条」却只翻得出 12 条。
+        """
         try:
-            count_filter = None
-            if item_type:
-                count_filter = Filter(must=[FieldCondition(key="type", match=MatchValue(value=item_type))])
             return self.qdrant.count(
                 collection_name=COLLECTION,
-                count_filter=count_filter,
+                count_filter=_card_filter(item_type=item_type, sources=sources),
                 exact=True,
             ).count
         except Exception:
@@ -244,16 +293,233 @@ class TechKnowledgeBase:
         """全量卡片 payload（历史数据回填 / 数据体检等离线任务用）"""
         return [p.payload for p in self._scroll_all()]
 
-    def sample(self, n: int, item_type: str = None) -> List[Dict[str, Any]]:
-        """随机抽取 n 张卡片（可按 type 过滤：repo/article，用于「换一批」秒回）"""
-        scroll_filter = None
-        if item_type:
-            scroll_filter = Filter(must=[FieldCondition(key="type", match=MatchValue(value=item_type))])
-        points = self._scroll_all(scroll_filter)
+    def sample(self, n: int, item_type: str = None, sources: List[str] = None) -> List[Dict[str, Any]]:
+        """随机抽取 n 张卡片（可按 type / 来源平台过滤，用于「换一批」和筛选条）
+
+        `sources` 是 payload 里 `source_platform` 的取值集合（如 `lab_openai`、
+        `hackernews`），由 `/discover/articles/sources` 下发，调用方不自行拼接。
+        空列表按「不筛选」处理 —— 前端取消全部勾选时不该返回空页。
+        """
+        points = self._scroll_all(_card_filter(item_type=item_type, sources=sources))
         if not points:
             return []
         sample = random.sample(points, min(n, len(points)))
         return [p.payload for p in sample]
+
+    def source_counts(self, item_type: str = "article") -> List[Dict[str, Any]]:
+        """按来源平台聚合卡片数量：`[{"source_platform": key, "count": n}]`
+
+        给文章 tab 的筛选条用。必须取真实计数而不是「所有已知 feed」：
+        某个源连续抓取失败时，前端不该还摆着一个点了必然空页的按钮。
+        """
+        key = item_type or "*"
+        now = time.monotonic()
+        with self._source_lock:
+            cached = self._source_cache.get(key)
+            if cached and cached[0] > now:
+                return cached[1]
+
+        counter: Dict[str, int] = {}
+        for point in self._scroll_all(_card_filter(item_type=item_type)):
+            platform = (point.payload or {}).get("source_platform")
+            if platform:
+                counter[platform] = counter.get(platform, 0) + 1
+        rows = [
+            {"source_platform": platform, "count": count}
+            for platform, count in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+
+        with self._source_lock:
+            self._source_cache[key] = (now + SOURCE_CACHE_TTL, rows)
+        return rows
+
+    def category_counts(self, item_type: str = None) -> Dict[str, int]:
+        """按受控分类聚合卡片数量（onboarding 选兴趣方向时展示每类规模）"""
+        key = f"cc:{item_type or '*'}"
+        now = time.monotonic()
+        with self._source_lock:
+            cached = self._source_cache.get(key)
+            if cached and cached[0] > now:
+                return dict(cached[1])
+        counter: Dict[str, int] = {}
+        for point in self._scroll_all(_card_filter(item_type=item_type)):
+            category = (point.payload or {}).get("category")
+            if category:
+                counter[category] = counter.get(category, 0) + 1
+        with self._source_lock:
+            self._source_cache[key] = (now + SOURCE_CACHE_TTL, dict(counter))
+        return counter
+
+    # 主题向量缓存时长：新卡片入库会显式作废，这里是「绕过 upsert 写库」的保险
+    TOPIC_CACHE_TTL = 300.0
+
+    def topic_vectors(
+        self, categories: List[str], per_topic: int = 20
+    ) -> Dict[str, List[float]]:
+        """取若干分类下的代表性卡片向量：`{card_id: vector}`
+
+        用于新用户冷启动画像：所选主题 -> 该分类下的卡片向量质心。不下架卡片
+        不参与（它不该再影响推荐分布），退化向量交给上层 `weighted_mean_vector`
+        剔除。返回的向量是入库时那份，不重新 embed。
+        """
+        cats = [c for c in categories if c]
+        if not cats:
+            return {}
+        cache_key = f"{','.join(sorted(cats))}:{per_topic}"
+        now = time.monotonic()
+        with self._topic_lock:
+            cached = self._topic_cache.get(cache_key)
+            if cached and cached[0] > now:
+                return dict(cached[1])
+
+        vectors: Dict[str, List[float]] = {}
+        for category in cats:
+            filt = Filter(
+                must=[FieldCondition(key="category", match=MatchValue(value=category))],
+                must_not=[
+                    FieldCondition(key="hidden", match=MatchValue(value=True))
+                ],
+            )
+            try:
+                points, _ = self.qdrant.scroll(
+                    collection_name=COLLECTION,
+                    scroll_filter=filt,
+                    limit=max(1, per_topic),
+                    with_payload=True,
+                    with_vectors=True,
+                )
+            except Exception as e:  # noqa: BLE001 - 单类失败不影响其他主题
+                print(f"[WARN] topic_vectors failed: {e}")
+                continue
+            for point in points:
+                payload = point.payload or {}
+                item_id = payload.get("id")
+                vector = point.vector
+                if isinstance(vector, dict):
+                    vector = next(iter(vector.values()), None)
+                if item_id and vector:
+                    vectors[str(item_id)] = list(vector)
+        with self._topic_lock:
+            self._topic_cache[cache_key] = (
+                time.monotonic() + self.TOPIC_CACHE_TTL,
+                dict(vectors),
+            )
+        return vectors
+
+    def pinned_cards(
+        self,
+        item_type: Optional[str] = None,
+        sources: Optional[List[str]] = None,
+        limit: int = 3,
+    ) -> List[Dict[str, Any]]:
+        """置顶卡片（管理员在后台置顶的优质内容），按置顶时间倒序"""
+        if limit <= 0:
+            return []
+        must = [FieldCondition(key="pinned", match=MatchValue(value=True))]
+        if item_type:
+            must.append(
+                FieldCondition(key="type", match=MatchValue(value=item_type))
+            )
+        if sources:
+            must.append(
+                FieldCondition(
+                    key="source_platform", match=MatchAny(any=list(sources))
+                )
+            )
+        filt = Filter(
+            must=must,
+            must_not=[FieldCondition(key="hidden", match=MatchValue(value=True))],
+        )
+        payloads = [
+            point.payload
+            for point in self._scroll_all(filt)
+            if point.payload
+        ]
+        payloads.sort(key=lambda p: str(p.get("pinned_at") or ""), reverse=True)
+        return payloads[:limit]
+
+    # ==================== 管理后台内容运营 ====================
+
+    def admin_list_cards(
+        self, search: str = "", limit: int = 20, offset: int = 0
+    ) -> Dict[str, Any]:
+        """后台卡片列表（含下架/置顶状态），按「置顶 -> 时间」倒序。
+
+        与对外读路径不同：这里**包含已下架卡片** —— 管理员必须能看到并恢复它们，
+        否则下架操作就成了不可逆的隐藏。
+        """
+        needle = (search or "").strip().lower()
+        payloads = [p.payload for p in self._scroll_all() if p.payload]
+        if needle:
+            payloads = [
+                p
+                for p in payloads
+                if needle
+                in " ".join(
+                    str(p.get(k) or "")
+                    for k in ("id", "title", "summary", "one_liner", "source_platform")
+                ).lower()
+            ]
+        payloads.sort(
+            key=lambda p: (
+                bool(p.get("pinned")),
+                str(
+                    p.get("pinned_at")
+                    or p.get("collected_at")
+                    or p.get("published_at")
+                    or ""
+                ),
+            ),
+            reverse=True,
+        )
+        total = len(payloads)
+        start = max(0, offset)
+        page = payloads[start : start + max(1, limit)]
+        return {"items": page, "total": total}
+
+    def update_card_fields(
+        self, item_id: str, updates: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """局部更新卡片 payload（置顶 / 下架 / 摘要），返回合并后的 payload。
+
+        卡片可能不存在（id 打错或已清理）→ 返回 None，由路由返回 404。
+        Qdrant 写入失败直接向上抛：管理员操作必须知道「没保存成功」。
+        """
+        if not item_id or not updates:
+            return None
+        try:
+            points, _ = self.qdrant.scroll(
+                collection_name=COLLECTION,
+                scroll_filter=Filter(
+                    must=[FieldCondition(key="id", match=MatchValue(value=item_id))]
+                ),
+                limit=1,
+                with_payload=True,
+                with_vectors=False,
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"[WARN] update_card_fields lookup failed: {e}")
+            return None
+        if not points:
+            return None
+
+        point = points[0]
+        # set_payload 是「按 key 覆盖」：hidden=False 会显式写入 false，
+        # 筛选条件只排除 hidden=true，所以恢复上架无需删除字段。
+        self.qdrant.set_payload(
+            collection_name=COLLECTION,
+            payload=updates,
+            points=[point.id],
+            timeout=qdrant_timeout_seconds(settings.qdrant_write_timeout),
+        )
+        self.invalidate_candidate_pool()
+        with self._source_lock:
+            self._source_cache.clear()
+        with self._topic_lock:
+            self._topic_cache.clear()
+        merged = dict(point.payload or {})
+        merged.update(updates)
+        return merged
 
     def candidate_points(self, item_type: str = None, limit: int = 500) -> List[Dict[str, Any]]:
         """取**带向量**的候选集合：`[{"payload": {...}, "vector": [...]}]`
@@ -265,9 +531,7 @@ class TechKnowledgeBase:
         向量缺失的条目仍会返回（vector=None），由排序器统一按退化处理，
         这样「多少张没向量」在调用侧可见，不会静默消失。
         """
-        scroll_filter = None
-        if item_type:
-            scroll_filter = Filter(must=[FieldCondition(key="type", match=MatchValue(value=item_type))])
+        scroll_filter = _card_filter(item_type=item_type)
 
         points = []
         offset = None
@@ -526,8 +790,12 @@ class TechKnowledgeBase:
             must.append(FieldCondition(key="type", match=MatchValue(value=item_type)))
         # 用 payload 里的 id 排除自身，而不是 HasIdCondition：point id 是
         # md5(id) 前 16 位的整数，这里重算一遍等于把「寻址方式」抄到第二个地方，
-        # 一旦 upsert 侧改动就会静默失效
-        must_not = [FieldCondition(key="id", match=MatchValue(value=key))]
+        # 一旦 upsert 侧改动就会静默失效。
+        # 同时排除已下架卡片：相似推荐也是对外读路径。
+        must_not = [
+            FieldCondition(key="id", match=MatchValue(value=key)),
+            FieldCondition(key="hidden", match=MatchValue(value=True)),
+        ]
 
         _started = time.monotonic()
         try:

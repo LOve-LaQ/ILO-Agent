@@ -3,12 +3,15 @@ import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 
 import { ApiError } from '../../shared/api/client';
-import type { AdminUserItem } from './api';
+import type { AdminCardItem, AdminUserItem } from './api';
 import { CostPanel } from './components/CostPanel';
 import {
+  useAdminCards,
   useAdminUsers,
+  useDeleteUser,
   useFeatureFlags,
   useToggleFlag,
+  useUpdateCard,
   useUpdateRole,
 } from './hooks/useAdmin';
 import styles from './AdminPage.module.css';
@@ -54,6 +57,34 @@ export function AdminPage({ accountSlot, isAdmin, currentUserId }: AdminPageProp
   const [search, setSearch] = useState('');
   const users = useAdminUsers(search);
   const updateRole = useUpdateRole();
+  const deleteUser = useDeleteUser();
+  /** 正在二次确认删除的用户 id（null 表示没有待确认项） */
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+
+  // 内容运营：卡片搜索 / 行内改摘要
+  const [cardSearch, setCardSearch] = useState('');
+  const cards = useAdminCards(cardSearch);
+  const updateCard = useUpdateCard();
+  const [editingCardId, setEditingCardId] = useState<string | null>(null);
+  const [summaryDraft, setSummaryDraft] = useState('');
+
+  function startEditSummary(card: AdminCardItem) {
+    setEditingCardId(card.item_id);
+    setSummaryDraft(card.summary ?? '');
+  }
+
+  function saveSummary(card: AdminCardItem) {
+    const next = summaryDraft.trim();
+    if (!next) return;
+    if (next === (card.summary ?? '')) {
+      setEditingCardId(null);
+      return;
+    }
+    updateCard.mutate(
+      { itemId: card.item_id, patch: { summary: next } },
+      { onSuccess: () => setEditingCardId(null) },
+    );
+  }
 
   if (!isAdmin) {
     return (
@@ -165,10 +196,160 @@ export function AdminPage({ accountSlot, isAdmin, currentUserId }: AdminPageProp
 
         <section className={styles.section}>
           <header className={styles.sectionHead}>
+            <h2 className={styles.sectionTitle}>内容运营</h2>
+            <p className={styles.sectionHint}>
+              置顶的卡片排在发现页最前；下架后从发现页、搜索、推荐与相似推荐中隐藏
+              （收藏仍可打开，可随时恢复上架）；可直接改写摘要纠错。
+            </p>
+          </header>
+
+          <div className={styles.searchRow}>
+            <input
+              className={styles.search}
+              type="search"
+              value={cardSearch}
+              placeholder="按标题 / 摘要 / id 搜索卡片"
+              onChange={(event) => setCardSearch(event.target.value)}
+            />
+            <span className={styles.countText}>
+              {cards.data ? `共 ${cards.data.total} 张卡片` : ''}
+            </span>
+          </div>
+
+          {cards.isPending && <div className={styles.placeholder}>正在读取卡片…</div>}
+          {cards.isError && (
+            <div className={styles.notice}>
+              <div className={styles.noticeTitle}>读取失败</div>
+              <p className={styles.noticeBody}>{errorText(cards.error)}</p>
+            </div>
+          )}
+          {cards.data && cards.data.items.length === 0 && (
+            <div className={styles.placeholder}>没有匹配的卡片。</div>
+          )}
+
+          {cards.data && cards.data.items.length > 0 && (
+            <div className={styles.tableWrap}>
+              <table className={styles.table}>
+                <thead>
+                  <tr>
+                    <th>卡片</th>
+                    <th>来源</th>
+                    <th>摘要</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {cards.data.items.map((card) => {
+                    const busy =
+                      updateCard.isPending && updateCard.variables?.itemId === card.item_id;
+                    const editing = editingCardId === card.item_id;
+                    return (
+                      <tr key={card.item_id} className={card.hidden ? styles.cardRowHidden : undefined}>
+                        <td className={styles.cellUser} data-label="卡片">
+                          <div className={styles.cardTitle}>{card.title}</div>
+                          <div className={styles.cardMeta}>
+                            {card.type === 'repo' ? '仓库' : '文章'} · {card.item_id}
+                          </div>
+                        </td>
+                        <td data-label="来源">{card.source_platform || card.source || '—'}</td>
+                        <td className={styles.summaryCell} data-label="摘要">
+                          {editing ? (
+                            <div className={styles.summaryEdit}>
+                              <textarea
+                                className={styles.summaryInput}
+                                value={summaryDraft}
+                                maxLength={500}
+                                rows={3}
+                                aria-label={`${card.title} 的摘要`}
+                                onChange={(event) => setSummaryDraft(event.target.value)}
+                              />
+                              <span className={styles.confirmGroup}>
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  disabled={busy || !summaryDraft.trim()}
+                                  onClick={() => saveSummary(card)}
+                                >
+                                  {busy ? '保存中…' : '保存'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  disabled={busy}
+                                  onClick={() => setEditingCardId(null)}
+                                >
+                                  取消
+                                </button>
+                              </span>
+                            </div>
+                          ) : (
+                            card.summary || '—'
+                          )}
+                        </td>
+                        <td data-label="状态">
+                          {card.hidden ? (
+                            <span className={clsx(styles.badge, styles.badgeOff)}>已下架</span>
+                          ) : card.pinned ? (
+                            <span className={clsx(styles.badge, styles.badgeOn)}>已置顶</span>
+                          ) : (
+                            <span className={styles.actionHint}>正常</span>
+                          )}
+                        </td>
+                        <td data-label="操作">
+                          <span className={styles.confirmGroup}>
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              disabled={busy || card.hidden}
+                              onClick={() =>
+                                updateCard.mutate({
+                                  itemId: card.item_id,
+                                  patch: { pinned: !card.pinned },
+                                })
+                              }
+                            >
+                              {card.pinned ? '取消置顶' : '置顶'}
+                            </button>
+                            <button
+                              type="button"
+                              className={clsx('mini-btn', !card.hidden && styles.dangerBtn)}
+                              disabled={busy}
+                              onClick={() =>
+                                updateCard.mutate({
+                                  itemId: card.item_id,
+                                  patch: { hidden: !card.hidden },
+                                })
+                              }
+                            >
+                              {card.hidden ? '恢复上架' : '下架'}
+                            </button>
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              disabled={busy || editing}
+                              onClick={() => startEditSummary(card)}
+                            >
+                              改摘要
+                            </button>
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        <section className={styles.section}>
+          <header className={styles.sectionHead}>
             <h2 className={styles.sectionTitle}>用户角色</h2>
             <p className={styles.sectionHint}>
               管理员可切换他人的角色；不能修改自己的角色（避免最后一个管理员
-              把自己锁在门外）。
+              把自己锁在门外）。删除账号会立即清除该用户的收藏、学习记录等个人数据
+              并注销其登录态，不可恢复。
             </p>
           </header>
 
@@ -207,6 +388,7 @@ export function AdminPage({ accountSlot, isAdmin, currentUserId }: AdminPageProp
                     <th>角色</th>
                     <th>状态</th>
                     <th>注册时间</th>
+                    <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -214,6 +396,9 @@ export function AdminPage({ accountSlot, isAdmin, currentUserId }: AdminPageProp
                     const isSelf = item.id === currentUserId;
                     const busy =
                       updateRole.isPending && updateRole.variables?.userId === item.id;
+                    const deleting =
+                      deleteUser.isPending && deleteUser.variables === item.id;
+                    const confirming = confirmingId === item.id;
                     return (
                       <tr key={item.id}>
                         <td className={styles.cellUser} data-label="用户">
@@ -240,6 +425,41 @@ export function AdminPage({ accountSlot, isAdmin, currentUserId }: AdminPageProp
                         <td data-label="状态">{item.is_active ? '正常' : '已停用'}</td>
                         <td className={styles.mono} data-label="注册时间">
                           {formatTime(item.created_at)}
+                        </td>
+                        <td data-label="操作">
+                          {isSelf ? (
+                            <span className={styles.actionHint}>当前账号</span>
+                          ) : confirming ? (
+                            <span className={styles.confirmGroup}>
+                              <button
+                                type="button"
+                                className={`mini-btn ${styles.dangerSolid}`}
+                                disabled={deleting}
+                                onClick={() => {
+                                  deleteUser.mutate(item.id);
+                                  setConfirmingId(null);
+                                }}
+                              >
+                                {deleting ? '删除中…' : '确认删除'}
+                              </button>
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                disabled={deleting}
+                                onClick={() => setConfirmingId(null)}
+                              >
+                                取消
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              className={`mini-btn ${styles.dangerBtn}`}
+                              onClick={() => setConfirmingId(item.id)}
+                            >
+                              删除
+                            </button>
+                          )}
                         </td>
                       </tr>
                     );

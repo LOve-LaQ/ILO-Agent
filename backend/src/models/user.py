@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import Boolean, DateTime, String, text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import expression
 
@@ -53,6 +53,17 @@ class User(Base):
     # 账号注销（阶段 5）：申请注销的时间。冷静期内 is_active 置 false、可撤销；
     # 为什么不做「申请即删」：误操作与账号被盗后的冲动注销都不可逆，留一个窗口更稳。
     deletion_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # 新用户 onboarding：注册后选择的技术方向（受控分类 key 列表，见
+    # summary_spec.ONBOARDING_TOPICS）。它是兴趣画像的「冷启动信号」—— 新用户还没有
+    # 浏览/收藏/学习行为，没有这份选择就只能看随机流，个性化要等很久才生效。
+    interest_topics: Mapped[list] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    # 完成（或明确跳过）onboarding 的时间：非空后不再引导。
+    # 存量账号在迁移里回填为 created_at，避免老用户一登录就被弹到引导页。
+    onboarded_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     # 冷静期到期执行匿名化时写入。非空即代表「这是已注销的匿名壳」，

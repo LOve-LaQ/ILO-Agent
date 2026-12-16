@@ -89,7 +89,7 @@ def _poll(client, task_id: str, *, attempts: int = 60, interval: float = 0.05):
 
 
 # ---------------------------------------------------------------- 受理与进度
-def test_refresh_returns_202_without_waiting(client, stub_refresh):
+def test_refresh_returns_202_without_waiting(client, as_admin, stub_refresh):
     """接口必须立即返回，而不是等抓取跑完"""
     resp = client.post("/api/v1/discover/refresh?limit=5")
 
@@ -102,7 +102,7 @@ def test_refresh_returns_202_without_waiting(client, stub_refresh):
     assert body["poll_url"].endswith(body["task_id"])
 
 
-def test_task_progress_reaches_terminal(client, stub_refresh):
+def test_task_progress_reaches_terminal(client, as_admin, stub_refresh):
     task_id = client.post("/api/v1/discover/refresh?limit=5").json()["task_id"]
 
     snapshot = _poll(client, task_id)
@@ -116,28 +116,70 @@ def test_task_progress_reaches_terminal(client, stub_refresh):
     assert stub_refresh and stub_refresh[0]["limit"] == 5
 
 
-def test_duplicate_trigger_returns_409_with_running_task_id(client, slow_refresh):
+def test_duplicate_trigger_reuses_running_task(client, as_admin, slow_refresh):
+    """管理员重复点击不再 409：直接复用正在跑的任务，且不会开出第二条批次
+
+    原来的 409 语义对「运维补数据」是纯阻力（点第二下就报错），但放开锁又会让
+    两次并发各开一条采集批次、留下永远 running 的孤儿。复用的是两者的交集：
+    不报错、也不多跑一条。
+    """
+    first = client.post("/api/v1/discover/refresh?limit=5")
+    assert first.status_code == 202
+    task_id = first.json()["task_id"]
+    assert first.json()["reused"] is False
+
+    second = client.post("/api/v1/discover/refresh?limit=5")
+
+    assert second.status_code == 202, second.text
+    body = second.json()
+    assert body["reused"] is True
+    # 拿到的是同一个任务，前端接着看它的进度即可
+    assert body["task_id"] == task_id
+    assert body["poll_url"].endswith(task_id)
+
+
+def test_article_and_repo_share_the_same_lock(client, as_admin, slow_refresh):
+    """两条抓取通道打的是同一个知识库与同一批 LLM 配额，必须共用一把锁"""
     first = client.post("/api/v1/discover/refresh?limit=5")
     assert first.status_code == 202
     task_id = first.json()["task_id"]
 
-    second = client.post("/api/v1/discover/refresh?limit=5")
-
-    assert second.status_code == 409
-    body = second.json()
-    assert body["code"] == "TASK_ALREADY_RUNNING"
-    # 关键：要把正在跑的那个 id 告诉前端，前端才能接着看进度而不是报错了事
-    assert body["detail"]["task_id"] == task_id
-
-
-def test_article_and_repo_share_the_same_lock(client, slow_refresh):
-    """两条抓取通道打的是同一个知识库与同一批 LLM 配额，必须共用一把锁"""
-    assert client.post("/api/v1/discover/refresh?limit=5").status_code == 202
-
     resp = client.post("/api/v1/discover/refresh-articles?per_platform=2")
 
-    assert resp.status_code == 409
-    assert resp.json()["code"] == "TASK_ALREADY_RUNNING"
+    # 共用锁的体现：文章通道不会另起任务，而是复用仓库通道那个
+    assert resp.status_code == 202, resp.text
+    assert resp.json()["reused"] is True
+    assert resp.json()["task_id"] == task_id
+    # kind 必须反映实际在跑的任务（repo），不能是本次入参的 article ——
+    # 否则界面显示「文章采集中」而实际跑仓库，轮询接口又返回 repo，前后矛盾
+    assert resp.json()["kind"] == "repo"
+
+
+# ---------------------------------------------------------------- 权限边界
+def test_refresh_requires_login(anonymous_client):
+    """未登录不能触发抓取：成本最高的入口，匿名连门都不该摸到"""
+    resp = anonymous_client.post("/api/v1/discover/refresh?limit=5")
+
+    assert resp.status_code == 401, resp.text
+
+
+def test_refresh_rejects_regular_user(client):
+    """普通用户（默认夹具的 role=user）触发抓取返回 403
+
+    注意这里**不加 as_admin**：默认夹具注入的就是普通用户，正是要验的那一侧。
+    """
+    resp = client.post("/api/v1/discover/refresh?limit=5")
+
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["code"] == "ADMIN_REQUIRED"
+
+
+def test_refresh_articles_rejects_regular_user(client):
+    """文章通道与仓库通道同一道门禁，不能只关一头"""
+    resp = client.post("/api/v1/discover/refresh-articles?per_platform=2")
+
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["code"] == "ADMIN_REQUIRED"
 
 
 def test_unknown_task_returns_404(client):

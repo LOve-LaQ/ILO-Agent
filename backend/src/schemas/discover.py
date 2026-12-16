@@ -26,6 +26,21 @@ class CardListResponse(BaseModel):
     source: str = Field(..., description="数据来源：knowledge_base | github | sample")
 
 
+class SourceOption(BaseModel):
+    """一个可筛选的内容来源（公司博客 / 社区平台）"""
+
+    key: str = Field(..., description="source_platform 取值，作为 /articles?sources= 的参数")
+    name: str = Field(..., description="展示名，如 OpenAI / Google DeepMind")
+    count: int = Field(0, ge=0, description="当前知识库中该来源的文章条数")
+
+
+class SourceListResponse(BaseModel):
+    """来源列表响应（文章筛选条的选项）"""
+
+    items: List[SourceOption]
+    count: int
+
+
 class TaskAcceptedResponse(BaseModel):
     """采集任务已受理（202）
 
@@ -64,6 +79,13 @@ class TaskProgressResponse(BaseModel):
     new_count: int = 0
     skipped_count: int = 0
     failed_count: int = 0
+    stats: Optional[Dict[str, Any]] = Field(
+        None,
+        description=(
+            "本次采集的细分统计，当前只有 README 富化："
+            "{readme_target, readme_filled}。为 null 表示本次没做富化"
+        ),
+    )
     message: Optional[str] = None
     error: Optional[str] = None
     elapsed_ms: int = 0
@@ -178,20 +200,6 @@ class SearchResponse(BaseModel):
     note: Optional[str] = Field(None, description="口径说明或降级说明，前端原样展示")
 
 
-class TrendingResponse(BaseModel):
-    """GET /discover/trending 响应"""
-    items: List[TechCard]
-    updated_at: str
-
-
-class TaggedNewsResponse(BaseModel):
-    """GET /discover/by-tag/{tag} 响应"""
-
-    tag: str
-    items: List[TechCard]
-    count: int
-
-
 # ==================== 内容溯源（阶段 3） ====================
 
 
@@ -207,6 +215,9 @@ class ProvenanceBatch(BaseModel):
     new_count: int = 0
     skipped_count: int = 0
     failed_count: int = 0
+    stats: Optional[Dict[str, Any]] = Field(
+        None, description="本次采集的细分统计（如 README 富化 target/filled）"
+    )
     error: Optional[str] = None
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
@@ -251,6 +262,9 @@ class CardContentMeta(BaseModel):
     )
     size: Optional[int] = Field(None, description="原始字节数（截断前）")
     source: Optional[str] = Field(None, description="github-api | raw-cdn")
+    lang: Optional[Literal["zh", "en"]] = Field(
+        None, description="快照语言：zh=中文 README（中文优先），en=英文 README"
+    )
     truncated: bool = Field(False, description="是否因超出字符上限而截断")
     fetched_at: Optional[str] = Field(None, description="获取时间（ISO 8601）")
 

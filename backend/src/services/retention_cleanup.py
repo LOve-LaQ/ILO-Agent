@@ -23,7 +23,9 @@ from sqlalchemy import delete, func, or_, select
 
 from src.core.config import settings
 from src.core.db import get_session_factory, is_database_configured
-from src.models.engagement import UserActivity, UserBookmark
+from src.models.consent import ConsentRecord
+from src.models.engagement import BookmarkFolder, UserActivity, UserBookmark
+from src.models.interest import UserInterestProfile
 from src.models.learning import ChatMessage, LearningSession
 from src.models.notification import EmailOutbox
 from src.models.password_reset import PasswordResetToken
@@ -40,6 +42,45 @@ def _now() -> datetime:
 
 def _cutoff(days: int) -> datetime:
     return _now() - timedelta(days=max(0, days))
+
+
+def anonymize_user(db, user: User) -> None:
+    """立即删除一个账号的个人数据并匿名化 users 行（不 commit，由调用方控制事务）。
+
+    保留 users 行而不是硬删：collection_batches / llm_usage 等表有指向它的外键，
+    且行为流水可能仍引用该 id。身份信息（邮箱 / 用户名 / 密码）会被替换为占位值，
+    邮箱随之释放，可重新注册。
+    """
+    session_ids = list(
+        db.execute(
+            select(LearningSession.session_id).where(
+                LearningSession.user_id == user.id
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    # chat_messages 的 session_id 没有外键，必须显式按 session 清掉
+    if session_ids:
+        db.execute(delete(ChatMessage).where(ChatMessage.session_id.in_(session_ids)))
+    db.execute(delete(LearningSession).where(LearningSession.user_id == user.id))
+    db.execute(delete(UserBookmark).where(UserBookmark.user_id == user.id))
+    db.execute(delete(BookmarkFolder).where(BookmarkFolder.user_id == user.id))
+    db.execute(delete(UserActivity).where(UserActivity.user_id == user.id))
+    db.execute(delete(UserSession).where(UserSession.user_id == user.id))
+    db.execute(delete(PasswordResetToken).where(PasswordResetToken.user_id == user.id))
+    db.execute(delete(ConsentRecord).where(ConsentRecord.user_id == user.id))
+    db.execute(
+        delete(UserInterestProfile).where(UserInterestProfile.user_id == user.id)
+    )
+
+    token = uuid.uuid4().hex
+    user.email = f"deleted-{token}@deleted.invalid"
+    user.username = f"deleted_{token[:8]}"
+    user.password_hash = UNUSABLE_PASSWORD
+    user.is_active = False
+    user.deleted_at = _now()
 
 
 def anonymize_expired_deletions(db, *, dry_run: bool) -> int:
@@ -61,37 +102,8 @@ def anonymize_expired_deletions(db, *, dry_run: bool) -> int:
 
     processed = 0
     for user in users:
-        session_ids = list(
-            db.execute(
-                select(LearningSession.session_id).where(
-                    LearningSession.user_id == user.id
-                )
-            )
-            .scalars()
-            .all()
-        )
-
         if not dry_run:
-            # chat_messages 的 session_id 没有外键，必须显式按 session 清掉
-            if session_ids:
-                db.execute(
-                    delete(ChatMessage).where(ChatMessage.session_id.in_(session_ids))
-                )
-            db.execute(delete(LearningSession).where(LearningSession.user_id == user.id))
-            db.execute(delete(UserBookmark).where(UserBookmark.user_id == user.id))
-            db.execute(delete(UserActivity).where(UserActivity.user_id == user.id))
-            db.execute(delete(UserSession).where(UserSession.user_id == user.id))
-            db.execute(
-                delete(PasswordResetToken).where(PasswordResetToken.user_id == user.id)
-            )
-
-            token = uuid.uuid4().hex
-            user.email = f"deleted-{token}@deleted.invalid"
-            user.username = f"deleted_{token[:8]}"
-            user.password_hash = UNUSABLE_PASSWORD
-            user.is_active = False
-            user.deleted_at = _now()
-
+            anonymize_user(db, user)
         processed += 1
 
     if not dry_run:
@@ -177,6 +189,7 @@ def run_cleanup(*, dry_run: bool = False) -> Dict[str, int]:
 
 __all__ = [
     "UNUSABLE_PASSWORD",
+    "anonymize_user",
     "anonymize_expired_deletions",
     "purge_activities",
     "purge_sessions",

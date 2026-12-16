@@ -45,6 +45,20 @@ const KIND_LABELS: Record<string, string> = {
   article: '文章',
 };
 
+/**
+ * 原文富化结果（批次 stats）。
+ *
+ * 返回 null 表示「本次没做富化」—— 和「做了但一张都没抓到」必须长得不一样：
+ * 前者没什么可说，后者是出网代理挂了，得让运维看见。
+ */
+function readmeEnrichLabel(stats: ProvenanceBatch['stats']): string | null {
+  const target = Number(stats?.readme_target ?? 0);
+  const filled = Number(stats?.readme_filled ?? 0);
+  if (!Number.isFinite(target) || target <= 0) return null;
+  if (filled >= target) return `${filled} / ${target}`;
+  return `${filled} / ${target}（${target - filled} 条未取到，多为仓库已删或改名）`;
+}
+
 function batchDuration(batch: ProvenanceBatch): string {
   if (!batch.started_at) return '—';
   const start = new Date(batch.started_at).getTime();
@@ -99,6 +113,8 @@ export function ProvenancePanel({ data, loading, error, onRetry }: ProvenancePan
   const snapshotTitle = data.snapshot?.title;
   const currentTitle = data.card?.title;
   const overwritten = Boolean(snapshotTitle && currentTitle && snapshotTitle !== currentTitle);
+  // 原文富化结果只对仓库批次有意义；null 时整行不渲染（旧批次没有这项观测）
+  const enrichLabel = data.batch ? readmeEnrichLabel(data.batch.stats) : null;
 
   return (
     <div className={styles.provenance}>
@@ -151,6 +167,7 @@ export function ProvenancePanel({ data, loading, error, onRetry }: ProvenancePan
               {data.batch.fetched_count} / 新增 {data.batch.new_count} / 去重{' '}
               {data.batch.skipped_count} / 失败 {data.batch.failed_count}
             </Row>
+            {enrichLabel && <Row label="原文富化">{enrichLabel}</Row>}
             <Row label="耗时">{batchDuration(data.batch)}</Row>
             <Row label="开始">{fmtDateTime(data.batch.started_at) || '—'}</Row>
             {data.batch.params && (

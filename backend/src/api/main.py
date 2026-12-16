@@ -110,9 +110,11 @@ def _probe_dependencies() -> dict:
     checks: dict = {}
 
     try:
-        from src.core.redis_client import get_redis
+        from src.core.redis_client import probe_redis
 
-        checks["redis"] = "ok" if get_redis() is not None else "unavailable"
+        # 必须真实 ping：get_redis() 缓存的 client 在 Redis 运行中挂掉后仍非 None，
+        # 用它判断会让 /health 一直报 ok，监控看不见限流/会话撤销已静默降级。
+        checks["redis"] = "ok" if probe_redis() else "unavailable"
     except Exception as e:  # noqa: BLE001 - 探测失败不能把健康检查自己打倒
         logger.warning(f"[WARN] 健康检查探测 Redis 失败: {e}")
         checks["redis"] = "error"

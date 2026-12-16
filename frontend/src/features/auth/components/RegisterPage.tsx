@@ -1,10 +1,10 @@
 import { useCallback, useMemo, useState, type FormEvent } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 
 import { useToastStore } from '../../../components/ui/toastStore';
 import { ApiError } from '../../../shared/api/client';
-import { register } from '../api';
-import { completeSignIn, safeRedirect } from '../session';
+import { register, resendVerificationEmail } from '../api';
+import { safeRedirect } from '../session';
 import { CaptchaChallenge, type CaptchaResult } from './CaptchaChallenge';
 import { useCaptchaConfig } from '../hooks/useCaptchaConfig';
 import { checkPassword, checkUsername, passwordStrength, USERNAME_MAX, USERNAME_MIN } from '../validation';
@@ -54,9 +54,8 @@ function validateAll(values: {
   return errors;
 }
 
-/** 注册页。注册成功即进入登录态。 */
+/** 注册页。注册成功后转为「等待邮箱验证」提示页，验证通过才能登录。 */
 export function RegisterPage() {
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const showToast = useToastStore((state) => state.show);
 
@@ -70,6 +69,10 @@ export function RegisterPage() {
   const [termsError, setTermsError] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  /** 注册成功后进入「等待验证」态，保存验证邮件发往的邮箱 */
+  const [pendingEmail, setPendingEmail] = useState('');
+  const [resending, setResending] = useState(false);
+  const [resendNotice, setResendNotice] = useState('');
 
   const captcha = useCaptchaConfig();
   const captchaRequired = captcha.data?.enabled === true;
@@ -78,6 +81,9 @@ export function RegisterPage() {
   const [captchaReset, setCaptchaReset] = useState(0);
 
   const redirectTo = safeRedirect(searchParams.get('redirect'));
+  const loginLink = searchParams.get('redirect')
+    ? `/login?redirect=${encodeURIComponent(redirectTo)}`
+    : '/login';
 
   const allErrors = useMemo(
     () => validateAll({ email, username, password, confirm }),
@@ -136,9 +142,8 @@ export function RegisterPage() {
         captcha_ip: captchaRequired ? (captchaResult?.ip ?? null) : null,
         accept_terms: acceptedTerms,
       });
-      completeSignIn(data.access_token, data.user);
-      showToast(`注册成功，欢迎加入，${data.user.username}`);
-      navigate(redirectTo, { replace: true });
+      setPendingEmail(data.email);
+      showToast('注册成功，请查收验证邮件');
     } catch (cause) {
       if (cause instanceof ApiError) {
         // 人机校验类失败：让用户重新验证（token 可能已过期或被拒）
@@ -158,6 +163,65 @@ export function RegisterPage() {
     }
   }
 
+  async function handleResend() {
+    if (resending || !pendingEmail) return;
+    setResending(true);
+    setResendNotice('');
+    try {
+      const data = await resendVerificationEmail(pendingEmail);
+      setResendNotice(data.message);
+    } catch (cause) {
+      setResendNotice(cause instanceof ApiError ? cause.message : '发送失败，请稍后重试。');
+    } finally {
+      setResending(false);
+    }
+  }
+
+  if (pendingEmail) {
+    return (
+      <div className={styles.page}>
+        <div className={styles.card}>
+          <div className={styles.brand}>
+            <span className={styles.brandMark}>I</span>
+            <span>ILO 技术情报官</span>
+          </div>
+
+          <h1 className={styles.title}>验证你的邮箱</h1>
+          <p className={styles.sub}>
+            验证邮件已发送至 <strong>{pendingEmail}</strong>
+            ，请点击邮件里的链接完成验证。
+          </p>
+
+          <div className={styles.form}>
+            <div className={styles.notice} role="status">
+              完成邮箱验证后即可登录。没收到邮件？检查垃圾箱，或点下面重新发送。
+            </div>
+            {resendNotice && (
+              <div className={styles.notice} role="status">
+                {resendNotice}
+              </div>
+            )}
+            <button
+              type="button"
+              className={`btn btn-primary ${styles.submit}`}
+              onClick={() => void handleResend()}
+              disabled={resending}
+            >
+              {resending ? '发送中…' : '重新发送验证邮件'}
+            </button>
+          </div>
+
+          <p className={styles.foot}>
+            已完成验证？<Link to={loginLink}>去登录</Link>
+          </p>
+          <p className={styles.quietFoot}>
+            <Link to="/">← 先随便看看</Link>
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className={styles.page}>
       <div className={styles.card}>
@@ -167,7 +231,7 @@ export function RegisterPage() {
         </div>
 
         <h1 className={styles.title}>注册</h1>
-        <p className={styles.sub}>创建账号后即可开始学习，学习记录只对你自己可见。</p>
+        <p className={styles.sub}>创建账号并验证邮箱后即可开始学习，学习记录只对你自己可见。</p>
 
         <form className={styles.form} onSubmit={handleSubmit} noValidate>
           {error && (

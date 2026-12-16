@@ -87,6 +87,10 @@ class TaskState:
     new_count: int = 0
     skipped_count: int = 0
     failed_count: int = 0
+    # 细分统计（如 README 富化的 target/filled）。放在这里是为了让「采集成功了
+    # 但富化全失败」能在结束时的提示里说出来 —— 否则它只会出现在服务端日志里，
+    # 而用户永远不会去看日志。
+    stats: Optional[Dict[str, Any]] = None
     message: Optional[str] = None
     error: Optional[str] = None
     started_at: datetime = field(default_factory=_now)
@@ -135,6 +139,7 @@ class TaskState:
             "new_count": self.new_count,
             "skipped_count": self.skipped_count,
             "failed_count": self.failed_count,
+            "stats": self.stats,
             "message": self.message,
             "error": self.error,
             "elapsed_ms": max(0, elapsed_ms),

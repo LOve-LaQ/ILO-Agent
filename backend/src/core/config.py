@@ -365,10 +365,12 @@ def setup_logger():
         colorize=True,
     )
 
+    # 保留 30 天而不是 7 天：静默降级类故障（如富化失败）往往几周后才被人发现，
+    # 7 天等于「等你想起要查时，证据已经按计划删除了」。
     logger.add(
         LOG_DIR / "app_{time:YYYY-MM-DD_HH-mm-SS}.log",
         rotation="10 MB",
-        retention="7 days",
+        retention="30 days",
         level=settings.log_level,
         format=log_format,
         encoding="utf-8",  # 日志里有 emoji，Windows 默认 GBK 会编码失败

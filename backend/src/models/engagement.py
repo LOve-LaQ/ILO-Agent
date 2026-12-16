@@ -13,10 +13,12 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -51,6 +53,50 @@ ACTION_TYPES = (
 )
 
 
+# 收藏的阅读状态：unread=待看（默认），read=已读
+BOOKMARK_STATUSES = ("unread", "read")
+DEFAULT_BOOKMARK_STATUS = "unread"
+
+
+class BookmarkFolder(Base):
+    """用户自定义的收藏分类（单分类：一条收藏至多归属一个分类）
+
+    `(user_id, name)` 唯一：分类是给同一个人整理收藏用的，不同用户各自可以有
+    同名分类；同名检查在服务层按大小写不敏感做，这里用唯一约束兜住并发写入。
+    """
+
+    __tablename__ = "bookmark_folders"
+    __table_args__ = (
+        UniqueConstraint("user_id", "name", name="uq_bookmark_folders_user_id_name"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(50), nullable=False)
+    sort_order: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    def __repr__(self) -> str:  # pragma: no cover - 调试用
+        return f"<BookmarkFolder {self.user_id} {self.name}>"
+
+
 class UserBookmark(Base):
     """用户收藏的技术卡片（(user_id, item_id) 唯一，重复收藏幂等）"""
 
@@ -69,6 +115,22 @@ class UserBookmark(Base):
         index=True,
     )
     item_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    # 所属分类；为空表示「未分类」。删除分类时置空（SET NULL），收藏本身不消失
+    folder_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("bookmark_folders.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    # 收藏备注：为什么收藏 / 下次想重点看什么
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 阅读状态：unread 待看 / read 已读
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=DEFAULT_BOOKMARK_STATUS,
+        server_default=text(f"'{DEFAULT_BOOKMARK_STATUS}'"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

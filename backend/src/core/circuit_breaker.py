@@ -91,7 +91,7 @@ def is_open(scope: str) -> bool:
 
 
 def record_failure(scope: str) -> None:
-    """记一次失败；达到阈值即转入 OPEN"""
+    """记一次失败；达到阈值、或 HALF_OPEN 探测失败 → 转入 OPEN"""
     client = get_redis()
     if client is None:
         return
@@ -103,6 +103,16 @@ def record_failure(scope: str) -> None:
     failures_key, open_until_key, probe_key = _keys(scope)
     open_seconds = _open_seconds()
     try:
+        # 【关键】先判断这次失败是不是来自 HALF_OPEN 探测请求。
+        # is_open 放行探测时会 SET NX probe_key，只有抢到令牌的请求才会真的打到
+        # 下游、才会在此时调用 record_failure。所以 probe_key 存在 == 探测失败。
+        #
+        # 为什么不能只靠「count >= threshold」判断探测失败：开放期内所有请求都被
+        # is_open 拦截、不会调 record_failure，failures_key 的 TTL（=open_seconds）
+        # 在开放期结束时必然已过期。探测失败时 incr 得到的是全新的 1，远小于阈值；
+        # 若照普通失败累计，熔断会停在 HALF_OPEN 并继续放行真实调用 —— 保护被架空。
+        was_probe = bool(client.exists(probe_key))
+
         pipe = client.pipeline()
         pipe.incr(failures_key)
         pipe.ttl(failures_key)
@@ -114,18 +124,19 @@ def record_failure(scope: str) -> None:
         if count == 1 or int(ttl) < 0:
             client.expire(failures_key, open_seconds)
 
-        # 探测失败要把令牌放回去，否则半开之后再也没有人能探测
+        # 探测失败要把令牌放回去，否则下一轮 HALF_OPEN 再也没有人能探测
         client.delete(probe_key)
 
-        if count >= threshold:
+        # 探测失败立即重新 OPEN；普通失败累计到阈值也 OPEN
+        if was_probe or count >= threshold:
             client.set(
                 open_until_key,
                 time.time() + open_seconds,
                 ex=open_seconds * _OPEN_KEY_TTL_FACTOR,
             )
             logger.warning(
-                "event=circuit_open downstream={} failures={} open_seconds={}",
-                scope, count, open_seconds,
+                "event=circuit_open downstream={} failures={} open_seconds={} via_probe={}",
+                scope, count, open_seconds, was_probe,
             )
     except Exception as e:  # noqa: BLE001 - 计数失败不该影响业务结果
         logger.warning(f"[WARN] 熔断失败计数异常: {scope} - {e}")

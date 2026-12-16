@@ -54,6 +54,25 @@ def get_redis():
         return None
 
 
+def probe_redis() -> bool:
+    """真实探测 Redis 可用性（每次都 ping），供 /health 使用。
+
+    与 get_redis() 的区别：后者首次 ping 成功后会缓存 client，热路径（限流、
+    失败计数）不再重复探测 —— 这对性能是对的，但对健康检查是致命的：Redis
+    运行中挂掉后 get_redis() 仍返回旧 client，/health 会一路报 ok，监控看不见
+    故障。这里拿到 client 后强制再 ping 一次，如实反映当前连接状态。
+    """
+    client = get_redis()
+    if client is None:
+        return False
+    try:
+        client.ping()
+        return True
+    except Exception as e:  # noqa: BLE001 - 探测失败即视为不可用
+        logger.warning(f"[WARN] Redis 健康探测失败: {e}")
+        return False
+
+
 def set_redis_client(client) -> None:
     """测试注入（fakeredis）用；传 None 表示「视为不可用」"""
     global _client, _unavailable_logged
@@ -68,4 +87,4 @@ def reset_redis_client() -> None:
     _unavailable_logged = False
 
 
-__all__ = ["get_redis", "reset_redis_client", "set_redis_client"]
+__all__ = ["get_redis", "probe_redis", "reset_redis_client", "set_redis_client"]

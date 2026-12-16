@@ -147,3 +147,41 @@ class LlmUsageResponse(BaseModel):
     forecast: CostForecast
     notes: List[str] = Field(default_factory=list, description="后端生成的结论句，直接展示")
     price_table_note: str = Field("", description="计价口径说明（金额是写入时算的）")
+
+
+# ==================== 内容运营（卡片下架 / 置顶 / 改摘要）====================
+
+
+class AdminCardItem(BaseModel):
+    """后台卡片列表里的一行（含下架 / 置顶状态）"""
+
+    item_id: str
+    title: str
+    summary: Optional[str] = None
+    one_liner: Optional[str] = None
+    type: str = "repo"
+    source: Optional[str] = None
+    source_platform: Optional[str] = None
+    category: Optional[str] = None
+    hidden: bool = Field(False, description="已下架：从发现页 / 搜索 / 推荐中隐藏")
+    pinned: bool = Field(False, description="已置顶：在发现页卡片流中排在最前")
+    published_at: Optional[str] = None
+    collected_at: Optional[str] = None
+    pinned_at: Optional[str] = None
+
+
+class AdminCardListResponse(BaseModel):
+    """GET /admin/cards 响应"""
+
+    items: List[AdminCardItem]
+    count: int
+    total: int
+
+
+class AdminCardUpdateRequest(BaseModel):
+    """PATCH /admin/cards/{item_id} 请求体（只修改显式传入的字段）"""
+
+    hidden: Optional[bool] = Field(None, description="true 下架 / false 恢复上架")
+    pinned: Optional[bool] = Field(None, description="true 置顶 / false 取消置顶")
+    summary: Optional[str] = Field(None, min_length=1, max_length=500, description="手动改写摘要")
+    title: Optional[str] = Field(None, min_length=1, max_length=200, description="手动改写标题")

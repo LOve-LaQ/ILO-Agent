@@ -235,6 +235,208 @@
   flex-wrap: wrap;
 }
 
+/* ============ 收藏整理（分类 / 备注 / 状态） ============ */
+.bookmarkWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.folderBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.folderChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  transition: all 0.15s;
+}
+
+.folderChip:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+
+.folderChipOn {
+  border-color: var(--brand);
+  background: var(--brand-weak);
+  color: var(--brand);
+  font-weight: 600;
+}
+
+.folderCount {
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.folderChipOn .folderCount {
+  color: var(--brand);
+}
+
+.folderAddBtn {
+  font-size: 12.5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px dashed var(--border-strong);
+  color: var(--text-2);
+  background: transparent;
+}
+
+.folderAddBtn:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+
+.folderCreate {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.folderInput {
+  height: 30px;
+  min-width: 160px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.folderInput:focus {
+  outline: none;
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px var(--brand-weak);
+}
+
+.folderTools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--chip-bg);
+  font-size: 12.5px;
+}
+
+.folderToolsName {
+  color: var(--text-2);
+}
+
+.folderDangerHint {
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.folderDangerBtn {
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 12px;
+  border-radius: 7px;
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
+  background: var(--surface);
+}
+
+.folderDangerBtn:hover {
+  color: #fff;
+  background: var(--danger);
+  border-color: var(--danger);
+}
+
+.folderDangerBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.folderEmpty {
+  font-size: 13px;
+  color: var(--text-3);
+  padding: 18px 4px;
+}
+
+.folderSelect {
+  height: 30px;
+  max-width: 150px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 0 8px;
+  font-size: 12.5px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.folderSelect:disabled {
+  opacity: 0.6;
+}
+
+.statusBtnRead {
+  color: #1f7a45;
+  border-color: #bfe3cd;
+  background: #eaf7ef;
+}
+
+.statusBtnRead:hover {
+  color: #1f7a45;
+  border-color: #1f7a45;
+}
+
+.rowRead .rowTitle {
+  color: var(--text-2);
+}
+
+.noteText {
+  margin-top: 8px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+  background: var(--chip-bg);
+  border-radius: 8px;
+  padding: 6px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.noteEdit {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.noteInput {
+  flex: 1 1 240px;
+  height: 32px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.noteInput:focus {
+  outline: none;
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px var(--brand-weak);
+}
+
 /* ============ 小标签 ============ */
 .chip {
   flex: none;

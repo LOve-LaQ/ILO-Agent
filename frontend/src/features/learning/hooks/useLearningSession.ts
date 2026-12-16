@@ -256,10 +256,11 @@ export function useLearningSession() {
     if (store.open) return;
 
     try {
-      const list = await queryClient.fetchQuery({
-        queryKey: meKeys.sessions(),
-        queryFn: () => fetchSessions({ limit: 1 }),
-      });
+      // 恢复探测是一次性的「取最近一条」，绝不能写进 meKeys.sessions()（='all'）
+      // 缓存：那是「我的 → 学习记录」列表（limit=50）的 key，若用 limit=1 的结果
+      // 填充，用户紧接着进学习记录会命中这份残缺缓存，只显示 1 条还和角标总数打架。
+      // 直接调 API、不经过 queryClient，就不污染任何列表缓存。
+      const list = await fetchSessions({ limit: 1 });
       const latest = list.items[0];
       if (!latest || latest.state === 'completed') return;
 

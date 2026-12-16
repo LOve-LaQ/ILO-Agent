@@ -175,6 +175,9 @@ export const api = {
   // 隐含成「置空」，管理后台这种表单最容易踩这个坑。
   patch: <T>(path: string, body?: unknown, options?: RequestOptions) =>
     request<T>(path, { ...options, method: 'PATCH', body }),
+  // PUT：整体替换语义（如「保存我选的全部兴趣方向」—— 没选的应当被移除）
+  put: <T>(path: string, body?: unknown, options?: RequestOptions) =>
+    request<T>(path, { ...options, method: 'PUT', body }),
   delete: <T>(path: string, options?: RequestOptions) =>
     request<T>(path, { ...options, method: 'DELETE' }),
 };

@@ -16,12 +16,18 @@ import { SkeletonGrid } from './components/SkeletonGrid';
 import { Toolbar } from './components/Toolbar';
 import styles from './DiscoveryPage.module.css';
 import { useCards } from './hooks/useCards';
+import { useArticleSources } from './hooks/useArticleSources';
 import { useRefreshCards } from './hooks/useRefreshCards';
 import { timeRangeLabel, useDiscoveryStore, type TimeRange } from './store';
 
 interface DiscoveryPageProps {
   /** 账号区域插槽，由组合根注入（发现页本身不依赖 auth feature） */
   accountSlot?: ReactNode;
+  /**
+   * 当前用户是否管理员。抓取是管理员专属的高成本操作（后端 `AdminUser` 校验），
+   * 非管理员不渲染「抓取最新」按钮 —— 发现页同样不 import auth，由组合根传值。
+   */
+  isAdmin?: boolean;
 }
 
 /**
@@ -32,12 +38,15 @@ interface DiscoveryPageProps {
  * 而且它们回答的是同一个问题：**现在有什么值得学** —— 卡片是随机抽样，
  * 榜单是排名，只是同一件事的两种看法。
  */
-export function DiscoveryPage({ accountSlot }: DiscoveryPageProps) {
+export function DiscoveryPage({ accountSlot, isAdmin = false }: DiscoveryPageProps) {
   const activeView = useDiscoveryStore((state) => state.activeView);
   const timeRange = useDiscoveryStore((state) => state.timeRange);
+  const articleSources = useDiscoveryStore((state) => state.articleSources);
   const counts = useDiscoveryStore((state) => state.counts);
   const setActiveView = useDiscoveryStore((state) => state.setActiveView);
   const setTimeRange = useDiscoveryStore((state) => state.setTimeRange);
+  const toggleArticleSource = useDiscoveryStore((state) => state.toggleArticleSource);
+  const clearArticleSources = useDiscoveryStore((state) => state.clearArticleSources);
   const setCount = useDiscoveryStore((state) => state.setCount);
   const showToast = useToastStore((state) => state.show);
 
@@ -49,7 +58,10 @@ export function DiscoveryPage({ accountSlot }: DiscoveryPageProps) {
 
   const { data, isPending, isError, error, isFetching, refetch } = useCards(tab, {
     enabled: !isAuxView,
+    // 来源筛选只作用于文章 tab：仓库卡片没有「公司」这个维度，传进去反而会污染查询键
+    sources: tab === 'article' ? articleSources : [],
   });
+  const { options: sourceOptions } = useArticleSources(tab === 'article' && !isAuxView);
   const { refreshing, progress, run: runRefresh } = useRefreshCards(tab);
   const { startLearning } = useLearningSession();
 
@@ -57,11 +69,13 @@ export function DiscoveryPage({ accountSlot }: DiscoveryPageProps) {
   const total = data?.total;
 
   // 把知识库总数回填到导航角标（未拉取过的 Tab 保持 –）
+  // 筛选态下 total 是「筛完的条数」，不能拿去覆盖角标 —— 否则勾一个公司，
+  // 顶部的「文章 320」会变成「文章 12」，看起来像数据丢了。
   useEffect(() => {
-    if (!isAuxView && typeof total === 'number') {
+    if (!isAuxView && typeof total === 'number' && !(tab === 'article' && articleSources.length > 0)) {
       setCount(tab, total);
     }
-  }, [isAuxView, tab, total, setCount]);
+  }, [isAuxView, tab, total, articleSources, setCount]);
 
   const handleShuffle = useCallback(async () => {
     await refetch();
@@ -99,6 +113,7 @@ export function DiscoveryPage({ accountSlot }: DiscoveryPageProps) {
         shuffleDisabled={isFetching}
         refreshDisabled={refreshing}
         actionsVisible={!isAuxView}
+        canRefresh={isAdmin}
         accountSlot={accountSlot}
       />
 
@@ -117,13 +132,24 @@ export function DiscoveryPage({ accountSlot }: DiscoveryPageProps) {
               onRefresh={() => void runRefresh()}
               shuffleDisabled={isFetching}
               refreshDisabled={refreshing}
+              canRefresh={isAdmin}
+              sourceOptions={sourceOptions}
+              selectedSources={articleSources}
+              onToggleSource={toggleArticleSource}
+              onClearSources={clearArticleSources}
             />
 
             {showSkeleton && <SkeletonGrid />}
             {!isPending && !isError && hasItems && (
               <CardGrid items={items} onStartLearning={handleStartLearning} />
             )}
-            {!isPending && !isError && !hasItems && <EmptyState />}
+            {!isPending && !isError && !hasItems && (
+              <EmptyState
+                canRefresh={isAdmin}
+                filtered={tab === 'article' && articleSources.length > 0}
+                onClearFilters={clearArticleSources}
+              />
+            )}
             {isError && <ErrorState message={errorMessage} onRetry={() => void refetch()} />}
           </>
         )}

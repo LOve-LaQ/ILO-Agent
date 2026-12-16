@@ -38,7 +38,7 @@ export const LANG_COLORS: Record<string, string> = {
 };
 
 /** 来源平台标识（用于文章卡左上角 logo） */
-export type SourceLogoKey = 'hn' | 'lob' | 'dev' | 'so' | 'gh';
+export type SourceLogoKey = 'hn' | 'lob' | 'dev' | 'so' | 'gh' | 'ai' | 'ax';
 
 const SOURCE_LOGO: Record<string, { key: SourceLogoKey; abbr: string }> = {
   'Hacker News': { key: 'hn', abbr: 'HN' },
@@ -47,6 +47,33 @@ const SOURCE_LOGO: Record<string, { key: SourceLogoKey; abbr: string }> = {
   'Stack Overflow': { key: 'so', abbr: 'SO' },
   'GitHub Trending': { key: 'gh', abbr: 'GH' },
   GitHub: { key: 'gh', abbr: 'GH' },
+};
+
+/**
+ * AI 实验室 / 模型公司博客的缩写。
+ *
+ * 不加这张表的话，所有实验室卡片都会落进 `DEFAULT_LOGO` 显示成 GitHub 的 GH ——
+ * 来源筛选上线后这个问题会放大：筛「OpenAI」的结果里每张卡都顶着 GH 图标。
+ * 颜色统一走 `ai` 一个色（企业色半年一小改，按公司维护十六进制值不值）。
+ */
+const LAB_ABBR: Record<string, string> = {
+  OpenAI: 'OA',
+  'Google DeepMind': 'GD',
+  'Google Research': 'GR',
+  Anthropic: 'An',
+  'Anthropic Research': 'AR',
+  'Anthropic Engineering': 'AE',
+  'Meta AI': 'MA',
+  'Hugging Face': 'HF',
+  'Mistral AI': 'MI',
+  'Microsoft Research': 'MS',
+  NVIDIA: 'NV',
+  'AWS Machine Learning': 'AW',
+  BAIR: 'BA',
+  Cohere: 'Co',
+  Ollama: 'Ol',
+  Cursor: 'Cu',
+  'xAI (Grok)': 'xA',
 };
 
 const DEFAULT_LOGO: { key: SourceLogoKey; abbr: string } = { key: 'gh', abbr: 'GH' };
@@ -63,7 +90,13 @@ export function langColor(language?: string | null): string {
 
 export function sourceLogo(source?: string | null): { key: SourceLogoKey; abbr: string } {
   if (!source) return DEFAULT_LOGO;
-  return SOURCE_LOGO[source] ?? DEFAULT_LOGO;
+  const known = SOURCE_LOGO[source];
+  if (known) return known;
+  const labAbbr = LAB_ABBR[source];
+  if (labAbbr) return { key: 'ai', abbr: labAbbr };
+  // arXiv 的展示名带版本后缀（arXiv cs.AI / cs.LG / cs.CL），按前缀归一类
+  if (source.startsWith('arXiv')) return { key: 'ax', abbr: 'ax' };
+  return DEFAULT_LOGO;
 }
 
 /** 星数缩写：23400 -> 23k，8900 -> 8.9k */

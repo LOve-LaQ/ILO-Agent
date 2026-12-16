@@ -31,6 +31,11 @@ interface NavBarProps {
    */
   actionsVisible?: boolean;
   /**
+   * 是否展示「抓取最新」。抓取是管理员专属操作（后端 AdminUser 校验），
+   * 未登录 / 普通用户不渲染 —— 免得点下去吃 403。
+   */
+  canRefresh?: boolean;
+  /**
    * 账号区域插槽（登录 / 注册 / 当前用户）。
    * 由组合根（routes.tsx）注入，NavBar 自身不 import auth feature。
    */
@@ -46,6 +51,7 @@ export function NavBar({
   shuffleDisabled,
   refreshDisabled,
   actionsVisible = true,
+  canRefresh = false,
   accountSlot,
 }: NavBarProps) {
   return (
@@ -84,15 +90,19 @@ export function NavBar({
             >
               ↻
             </button>
-            <span className={styles.dotSep} />
-            <button
-              className="btn btn-primary"
-              type="button"
-              onClick={onRefresh}
-              disabled={refreshDisabled}
-            >
-              🛰 抓取最新
-            </button>
+            {canRefresh && (
+              <>
+                <span className={styles.dotSep} />
+                <button
+                  className="btn btn-primary"
+                  type="button"
+                  onClick={onRefresh}
+                  disabled={refreshDisabled}
+                >
+                  🛰 抓取最新
+                </button>
+              </>
+            )}
           </div>
         )}
         {accountSlot && (

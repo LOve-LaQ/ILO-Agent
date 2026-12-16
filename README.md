@@ -23,8 +23,9 @@
 
 | 层 | 能力 | 状态 |
 |---|---|---|
-| **主线** | 定时抓取（GitHub Trending / Hacker News）→ 去重 → 中文摘要 → 向量入库 | ✅ |
+| **主线** | 定时抓取（GitHub Trending / Hacker News / arXiv / Hugging Face Daily Papers）→ 去重 → 中文摘要 → 向量入库 | ✅ |
 | **主线** | 首页推荐流：兴趣画像向量个性化排序 + 推荐理由 | ✅ |
+| **主线** | 新用户兴趣引导：注册后选 2~4 个方向，冷启动即生成个性化画像 | ✅ |
 | **主线** | GitHub 新星榜：本周 / 本月 × 8 种语言，按日均涨星排 | ✅ |
 | **主线** | 关键词搜索：语言 / 星数 / 排序筛选，支持 `topic:` `language:` 限定符 | ✅ |
 | **主线** | 相似项目推荐：按当前卡片向量查近邻，抽屉底部「接着该看什么」 | ✅ |
@@ -33,6 +34,7 @@
 | **支撑** | 双 Token 认证、限流、验证码、账号生命周期（改密 / 注销 / 数据导出） | ✅ |
 | **支撑** | LLM 成本账本 + 7 天花费预测面板 | ✅ |
 | **支撑** | 角色与 Feature Flag 管理后台 | ✅ |
+| **支撑** | 内容运营后台：卡片下架 / 置顶 / 手动改摘要 | ✅ |
 | **实验性** | 学习闭环（状态机 + 测验 + FSRS 间隔重复） | 后端完整，前端仅缺测验界面 |
 
 > 学习闭环的接口与算法都能跑通，但前端只做到「创建会话 → 讲解对话」。这块在 README 里单列一节说明，**不计入主线功能**。
@@ -189,6 +191,27 @@ flowchart TB
 
 写入路径是异步任务：`POST /discover/refresh` 立即返回 `task_id`，前端轮询 `GET /discover/tasks/{task_id}` 拿阶段进度，不会把 50 条摘要的 95 秒压在一个 HTTP 请求里。
 
+**抓取入口是管理员专属**（`AdminUser` 依赖：未登录 401 / 普通用户 403）。这是全站成本最高的操作——一次触发等于数十次 LLM 摘要，所以前端对非管理员直接不渲染「抓取最新」按钮，后端再做一次强制校验。管理员重复点击不会报 409，而是复用正在跑的那个任务（`202 + reused=true`），既不被拦也不会并发开出两条采集批次。
+
+#### 文章按来源筛选
+
+`GET /discover/articles?limit=6&sources=lab_openai,lab_xai`
+
+| 端点 | 权限 | 作用 |
+|---|---|---|
+| `GET /discover/articles/sources` | 匿名 | 可筛选来源 + 各自真实条数（筛选条的选项） |
+| `GET /discover/articles?sources=` | 匿名 | 按来源过滤文章，逗号分隔，最多 8 个 |
+
+三个设计点：
+
+1. **来源清单由后端下发**，前端不维护公司名单。`LAB_FEEDS` 加一行 feed，筛选条自动多一个选项，前端零改动。
+2. **筛选下推到 Qdrant**，不是「取 6 条再过滤」。过滤键用抓取层就写好的 `source_platform`（`lab_openai` / `hackernews` / …），所以历史卡片天然可筛，不需要回填数据。个性化排序也是先按来源裁候选池再算相似度——反过来的话勾一个来源就只剩一两条。
+3. **未知来源 422**（`ARTICLE_SOURCE_UNKNOWN`）而不是静默忽略：传了不存在的键说明调用方硬编码了名单，静默忽略会让页面「看着正常、永远少几条」。
+
+前端把胶囊排在一个可横向滑动的框里（`components/SourceChips.tsx`），因为来源数量会随 `LAB_FEEDS` 增长，21 个胶囊在任何桌面宽度下都排不满一行。四个细节值得注意：箭头只在真有溢出的那一侧出现（滚动位置 + `ResizeObserver` 同时判断内容和容器宽度，只看滚动事件的话首屏渲染完箭头永远不出现）；箭头绝对定位、叠在内容上，若让它占位，箭头出现/消失会改变可滚动宽度，边界处会来回抖动；滚轮纵向滚动被翻译成横向滚动，但到两端就把事件交还页面，否则光标停在这排上整页都滚不动；触屏没有 hover，箭头隐藏、改用只在溢出侧生效的 `mask-image` 渐隐。
+
+当前登记的实验室源在 `backend/src/modules/discovery/lab_blog_fetcher.py` 的 `LAB_FEEDS`：OpenAI、Google DeepMind、Google Research、Anthropic（新闻/研究/工程）、Meta AI、Hugging Face、Mistral、Microsoft Research、NVIDIA、AWS ML、BAIR、Cohere、Ollama、Cursor、xAI (Grok)，外加 arXiv cs.AI/LG/CL 三个论文源。
+
 ### 2. 查询：GitHub 新星榜
 
 `GET /discover/rankings?window=week&language=rust&limit=20`
@@ -302,6 +325,7 @@ LLM 调用最容易被「先做功能、后发现账单」坑掉，所以每次�
 | 限流 | 注册 5/时·IP、登录 20/15min·IP + 10/15min·账号、搜索 120/时、学习对话 60/时……（Redis 固定窗口） |
 | 登录锁定 | 账号维度计数，阈值后统一话术「登录尝试过于频繁」，不暴露账号是否存在 |
 | 人机校验 | VAPTCHA V4，注册 / 找回强制，登录仅在已有失败记录时要求 |
+| 邮箱验证 | 注册后发确认邮件（SMTP），确认前登录一律 403 `EMAIL_NOT_VERIFIED`；`email/resend` 匿名可用、IP+邮箱双维度限流、响应不区分邮箱是否存在 |
 | 密码策略 | NIST SP 800-63B 口径：8–72 字节 + 弱密码黑名单 + 与用户名重合即拒 |
 | 隐私 | IP 落库前用 `IP_HASH_SECRET` 做 HMAC-SHA256，不可反查；未配置则不记录 |
 
@@ -348,7 +372,7 @@ POST /learning/complete  归档 → 计算下次复习间隔
 
 | 分组 | 端点 |
 |---|---|
-| `/api/v1/discover` | `GET news` `GET articles` `POST refresh` `POST refresh-articles` `GET tasks/{id}` `GET rankings` `GET search` `GET trending` `GET by-tag/{tag}` `GET cards/{id}/content` `GET cards/{id}/provenance` `GET cards/{id}/digest` `GET cards/{id}/similar` |
+| `/api/v1/discover` | `GET news` `GET articles` `POST refresh` `POST refresh-articles` `GET tasks/{id}` `GET rankings` `GET search` `GET cards/{id}/content` `GET cards/{id}/provenance` `GET cards/{id}/digest` `GET cards/{id}/similar` |
 | `/api/v1/auth` | `POST register` `POST login` `POST refresh` `POST logout` `GET captcha` `POST password/forgot` `POST password/reset` `POST password/change` `POST account/delete` `POST account/delete/cancel` `GET sessions` `DELETE sessions/{id}` `DELETE sessions` `POST email/confirm` `POST email/resend` `GET me` |
 | `/api/v1/me` | `GET profile` `GET bookmarks` `POST bookmarks/{id}` `DELETE bookmarks/{id}` `GET sessions` `GET sessions/{id}` `GET activities` `GET export` |
 | `/api/v1/admin` | `GET features` `PATCH features/{key}` `GET users` `PATCH users/{id}/role` `GET whoami` `GET llm/usage` |
@@ -489,6 +513,8 @@ python -m pytest -m eval                     # 只跑 eval 门禁（会真实调
 
 ## 部署
 
+> **内网部署**（公司/实验室局域网、无公网域名）见专门指南：[docs/INTRANET_DEPLOY.md](docs/INTRANET_DEPLOY.md)——含纯 HTTP 下 Cookie Secure 的处理、离线依赖导入、验证清单与运维命令。
+
 ### 单端口同源
 
 ```bash
@@ -501,6 +527,8 @@ FRONTEND_DIST=                 # 留空则默认 <项目根>/frontend/dist
 > Windows 上 Starlette 传入的 path 是反斜杠形式（`api\v1\x`），直接 `startswith("api/")` 会静默失配，判断前必须先归一化分隔符。
 
 ### 内网穿透
+
+> 给面试官演示、需要公网 HTTPS 链接？直接看 **[公网演示指南](docs/PUBLIC_DEMO.md)**（cpolar 一条命令 + 已备好的演示账号 + 演示前检查清单）。
 
 **只暴露 8000，不要把 5173 也穿透出去。** 两条隧道的子域互为跨站，`SameSite=Lax` 的 refresh Cookie 不会被发送，表现就是「登录成功、一刷新掉登录」。
 
@@ -522,10 +550,18 @@ cpolar.exe http 8000        # https://xxxx.r3.cpolar.cn -> http://localhost:8000
 ### 容器（一条命令起整套）
 
 ```bash
-cp backend/.env.example backend/.env   # 至少填 JWT_SECRET 与 LLM Key；DATABASE_URL 会被 compose 覆盖为容器地址
+# 1) 应用配置：compose 通过 env_file 把它注入容器（DATABASE_URL 会被 compose 覆盖为容器地址）
+cp backend/.env.example backend/.env   # 至少填 JWT_SECRET 与 LLM Key
+
+# 2) compose 变量插值：${POSTGRES_PASSWORD:?} 只读【项目根】.env，不读 backend/.env。
+#    干净 clone 没有根 .env，缺这一步会直接报 "POSTGRES_PASSWORD is missing"。
+printf 'POSTGRES_PASSWORD=<与 backend/.env 同一个强口令>\n' > .env
+
 docker compose up -d --build
 # 打开 http://localhost:8000 —— 前端与 API 同源，对外只有这一个端口
 ```
+
+> 两个 `.env` 的分工：`backend/.env` 由 `env_file` 注入容器运行时环境；项目根 `.env` 只给 `docker compose` 做变量插值（`POSTGRES_PASSWORD`）。两边口令必须一致，否则 `postgres` 服务与 `api` 连不上同一个库。根 `.env` 被 `.gitignore` 忽略，不会提交。
 
 镜像是两阶段构建：`node:22-alpine` 跑 `npm ci && npm run build`，`python:3.13-slim` 装后端依赖并托管上一步的 `dist/`。compose 编排四个服务：
 
@@ -540,7 +576,7 @@ docker compose up -d --build
 
 版本对齐：qdrant 钉 `v1.19.1`，与 `qdrant-client` 1.20 及数据段格式一致——早期写死的 `v1.15.4` 读不了 v1.19 写的 `InRamMmap` 段，启动直接 panic。Redis 只存 1h TTL 的会话缓存，若从旧卷（Redis 8 的 RDB v15）升级到 `redis:7-alpine` 报 `Can't handle RDB format version 15`，删掉 `redis_data` 卷重建即可，无持久数据可丢。
 
-⚠️ 生产上线前必须改三处：compose 里的 `POSTGRES_PASSWORD` 与 `DATABASE_URL` 口令（当前是开发默认值）、`JWT_SECRET`（至少 32 字节）、`COOKIE_SECURE=true`（HTTPS）。此外 compose 用 `env_file` 可选加载 `backend/.env` 带入真实 Key，文件不存在也能以降级模式启动。
+⚠️ 生产上线前必须改三处：项目根 `.env` 与 `backend/.env` 里**同一个** `POSTGRES_PASSWORD` 强口令（`${POSTGRES_PASSWORD:?}` 是硬失败，没有开发默认值）、`JWT_SECRET`（至少 32 字节）、`COOKIE_SECURE=true`（HTTPS）。此外 compose 用 `env_file` 可选加载 `backend/.env` 带入真实 Key，该文件不存在也能以降级模式启动——但根 `.env` 的 `POSTGRES_PASSWORD` 不能省。
 
 > 构建环境提示：若 Docker daemon 配了失效的代理，`docker compose build` 会在拉基础镜像阶段失败（报 `app settings HTTPS proxy ... refused`）。此时需要在 Docker Desktop 设置里修正代理或配置国内镜像源——这是本机环境问题，与镜像本身无关。
 
@@ -573,7 +609,7 @@ PostgreSQL 必需（账号、收藏、会话、成本台账）。Redis 缺失时
 - [x] 首屏按需加载：MarkdownBody 改门面 + `React.lazy`，markdown 退出 modulepreload，首屏 244 → 150 KB gzip（-39%）；抽屉保持常驻以保留刷新恢复会话。数据对比与踩坑见 `docs/bundle/COMPARISON.md`
 
 **中期**
-- [ ] 检索质量评测纳入 CI：`evals/` 已有数据集与判分脚本，缺自动门禁
+- [x] 检索质量评测纳入 CI：`.github/workflows/eval-gate.yml` 在 push main / PR / 每日定时跑 `pytest -m eval`，缺 `DEEPSEEK_API_KEY` 时明确跳过而不误报通过
 - [ ] 榜单与搜索结果的本地沉淀：命中的仓库可一键入库并生成解读
 - [ ] 推送通道扩展（邮件摘要 / Telegram Bot）
 

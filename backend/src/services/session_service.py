@@ -263,14 +263,33 @@ def revoke_session(db: OrmSession, session: UserSession) -> None:
 
 
 def revoke_by_jti(db: OrmSession, jti: Optional[str]) -> bool:
-    """按 refresh 的 jti 撤销会话（登出时用）。返回是否命中了活跃会话。"""
+    """按 refresh 的 jti 撤销会话链（登出时用）。返回是否撤销了活跃会话。
+
+    客户端持有的 refresh 可能已经被轮换过：每次 /refresh 都会作废旧行、用
+    `replaced_by_jti` 指向新会话。若只撤销 token 直接对应的那一行，它早已
+    `revoked_at != None`，`revoke_session` 幂等短路 —— 结果 Cookie 清了、服务端
+    新会话还活着，任何仍持有新 refresh 的人能继续换发 access，「登出」形同虚设
+    （多标签页在途刷新、固定 Cookie 的客户端都会触发）。
+
+    所以这里沿 `replaced_by_jti` 一路追到链尾，把链上仍活跃的会话都撤销 ——
+    通常只有末端一个活跃。刻意**不**用 revoke_all_sessions：那会把该用户其他
+    设备的会话一起踢下线，语义错误。用 seen 集合防数据异常造成的环。
+    """
     if not jti:
         return False
-    session = _find_by_jti(db, jti)
-    if session is None:
-        return False
-    revoke_session(db, session)
-    return True
+    seen: set = set()
+    current = _find_by_jti(db, jti)
+    revoked_any = False
+    while current is not None and current.refresh_jti not in seen:
+        seen.add(current.refresh_jti)
+        if current.revoked_at is None:
+            revoke_session(db, current)
+            revoked_any = True
+        next_jti = current.replaced_by_jti
+        if not next_jti:
+            break
+        current = _find_by_jti(db, next_jti)
+    return revoked_any
 
 
 def revoke_all_sessions(

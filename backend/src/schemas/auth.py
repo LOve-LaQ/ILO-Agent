@@ -148,14 +148,18 @@ class UserPublic(BaseModel):
     email: str
     username: str
     is_active: bool
-    # 邮箱是否已验证（阶段 5 确认邮件）。注册不做阻塞式校验，因此 false 是正常状态，
-    # 仅用于向用户提示「收不到确认邮件 = 邮箱可能填错了」。
+    # 邮箱是否已验证：未验证账号不能登录（注册后须先点确认邮件里的链接）。
     email_verified: bool
     # 角色（阶段 6）：前端据此决定是否显示「管理后台」入口。
     # 【这只是展示层的便利】真正的鉴权在后端 require_admin，前端隐藏入口不等于
     # 有权限边界 —— 任何人都可以直接请求 /admin/*，只是会拿到 403。
     role: str = "user"
     created_at: datetime
+    # 新用户 onboarding 是否已完成（含主动跳过）；false 时前端登录后引导去选兴趣方向
+    onboarded: bool = False
+    interest_topics: List[str] = Field(
+        default_factory=list, description="用户在 onboarding 中选择的技术方向（分类 key）"
+    )
 
     @classmethod
     def from_user(cls, user: Any) -> "UserPublic":
@@ -170,13 +174,29 @@ class UserPublic(BaseModel):
             email_verified=user.email_verified_at is not None,
             role=effective_role(user, settings.admin_emails),
             created_at=user.created_at,
+            onboarded=getattr(user, "onboarded_at", None) is not None,
+            interest_topics=list(getattr(user, "interest_topics", None) or []),
         )
+
+
+class RegisterResponse(BaseModel):
+    """POST /auth/register 响应：账号已创建但尚未验证，须先确认邮箱再登录"""
+
+    status: str = "ok"
+    message: str
+    email: str = Field(..., description="验证邮件发往的邮箱")
 
 
 class EmailConfirmRequest(BaseModel):
     """POST /auth/email/confirm：确认邮件链接里的凭据"""
 
     token: str = Field(..., min_length=1, description="确认邮件链接中的令牌")
+
+
+class EmailResendRequest(BaseModel):
+    """POST /auth/email/resend：按邮箱重发确认邮件（未登录可达）"""
+
+    email: EmailStr
 
 
 class TokenResponse(BaseModel):

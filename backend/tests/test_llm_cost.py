@@ -19,6 +19,7 @@ from sqlalchemy import delete, func, select
 from src.core.db import get_session_factory, is_database_configured
 from src.models.llm_usage import LlmUsage
 from src.models.user import User
+from tests._auth_helpers import register_and_login
 from src.services.llm_cost import CN_TZ
 from src.services.llm_usage import build_call, record_call
 
@@ -38,16 +39,14 @@ def _hdr(access_token: str) -> dict:
 
 def _register(client) -> dict:
     token = uuid.uuid4().hex[:10]
-    resp = client.post(
-        "/api/v1/auth/register",
-        json={
+    return register_and_login(
+        client,
+        {
             "email": f"{EMAIL_PREFIX}{token}@example.com",
             "username": f"cost_{token}",
             "password": PASSWORD,
         },
     )
-    assert resp.status_code == 201, resp.text
-    return resp.json()
 
 
 def _promote(email: str) -> None:

@@ -21,6 +21,10 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 # 按占比卡会把合格的中文简介误杀；而英文原文的汉字数为 0，两者一刀两断。
 MIN_SUMMARY_CJK_CHARS = 10
 
+# 送入摘要 prompt 的 README 摘录上限：摘要只要 40~90 字，开头几段足以定调；
+# 截太长会让一批 20 条的 prompt 膨胀，也会稀释一句描述的权重。
+MAX_SUMMARY_README_CHARS = 1200
+
 
 def is_chinese_text(text, min_cjk: int = MIN_SUMMARY_CJK_CHARS) -> bool:
     """判断一段文案是否「以中文书写」。
@@ -61,6 +65,44 @@ CATEGORY_LABELS = {
     "other": "其他",
 }
 
+# 新用户 onboarding 可选的技术方向（= 受控分类去掉兜底的 other）。
+# 主题直接映射到卡片 payload 的 category，因此不需要额外维护「主题 -> 关键词」表，
+# 兴趣画像按所选分类下的卡片向量求质心即可。
+ONBOARDING_TOPICS = [c for c in CATEGORIES if c != "other"]
+
+TOPIC_DESCRIPTIONS = {
+    "backend": "服务端框架、API 设计、编程语言与工程实践",
+    "frontend": "React / Vue、构建工具、浏览器与交互体验",
+    "ai_ml": "大模型、Agent、RAG、训练与推理工具",
+    "devops": "容器、K8s、CI/CD、可观测性与云原生",
+    "database": "数据库、存储引擎、缓存与检索系统",
+    "mobile": "iOS / Android / 跨端框架与客户端工具",
+    "security": "漏洞分析、认证授权、攻防与合规",
+    "tools": "CLI、IDE、效率工具与开发者基础设施",
+}
+
+
+def _readme_excerpt_for_summary(readme: str, limit: int = MAX_SUMMARY_README_CHARS) -> str:
+    """把 README 压成摘要 prompt 可用的短摘录。
+
+    很多仓库的 GitHub 描述为空，真正说明「这是什么」的是 README 开头的几段；
+    只给它一行标题时模型只能写「无描述、无法确定」。这里去掉图片/badge/HTML
+    和链接语法，保留正文前若干字符。
+    """
+    text = (readme or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    lines = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip().lstrip("#").strip()
+        if line:
+            lines.append(line)
+    compact = re.sub(r"\s+", " ", " ".join(lines)).strip()
+    return compact[:limit]
+
 
 def build_summary_prompt(items, kind: str = "repo") -> str:
     """构建批量结构化摘要的 prompt（kind: repo=仓库 / article=技术文章）"""
@@ -70,14 +112,19 @@ def build_summary_prompt(items, kind: str = "repo") -> str:
         desc = (r.get("summary") or r.get("description") or "").strip()[:220]
         lang = r.get("language") or ""
         topics = ", ".join((r.get("core_concepts") or [])[:4])
-        lines.append(f"{i + 1}. {r['title']} | 描述: {desc} | 语言: {lang} | topics: {topics}")
+        line = f"{i + 1}. {r['title']} | 描述: {desc} | 语言: {lang} | topics: {topics}"
+        if kind != "article":
+            excerpt = _readme_excerpt_for_summary(r.get("raw_content") or "")
+            if excerpt:
+                line += f" | README摘录: {excerpt}"
+        lines.append(line)
 
     categories = "、".join(CATEGORIES)
 
     # 写作质量硬约束（对仓库和文章同时生效）：
     # - summary 是面向展示与向量检索的主文案，必须完整成句、自然收尾，且控制长度以便卡片三行内展示
     # - 提示词会告知模型该字段将用于向量化语义检索，促使它自然带上领域关键词
-    quality_rules = "\n语言要求：除 category 外，所有字段必须用简体中文书写。输入里的英文描述/标题只是素材，必须阅读理解后**改写成中文**，严禁原样照抄或直接搬运英文句子。仅专有名词与业界通用技术术语（如 Kubernetes、Rust、Docker、API、RAG）可保留英文，其余一律中文化；只要出现成句的英文，就视为不合格。\n\n事实边界要求：只能依据素材里给出的标题、描述、语言、topics 来写。素材没提到的功能、性能数字、对比结论、适用场景一律不许写，也不要把“常识推断”当素材事实来写（例如把 “C/C++” 推成“CPU 原生加速”、把 “workflow” 推成“可视化编排”、给只列出部分模型的仓库补上没提到的模型名）。当素材不足以支撑 problem/highlights 时，就写保守或留空，宁可少写也不要编造。\n\n写作要求：summary 原则上控制在 40~90 个中文字符之间（按中文字数计）；素材确实单薄时允许更短，但任何情况下都不得为凑字数而添加材料外信息。如果内容较多，请拆成 2 个短句并尽早使用句号收束，切忌写成一句超过 90 字的超长单句，也不要用分号硬凑；每一条文案语意完整、自然收尾，禁止用省略号或写到一半截断；禁止‘这是一个/该项目/本文’式的空洞开头。summary 会被用于向量化语义检索，请自然融入所属领域与技术关键词（如 RAG、向量数据库、k8s、编译器），不要写泛泛的套话。"
+    quality_rules = "\n语言要求：除 category 外，所有字段必须用简体中文书写。输入里的英文描述/标题只是素材，必须阅读理解后**改写成中文**，严禁原样照抄或直接搬运英文句子。仅专有名词与业界通用技术术语（如 Kubernetes、Rust、Docker、API、RAG）可保留英文，其余一律中文化；只要出现成句的英文，就视为不合格。\n\n事实边界要求：只能依据素材里给出的标题、描述、README 摘录、语言、topics 来写。README 摘录存在时以其为主，不要因为仓库描述为空就写「无描述、无法确定」之类的免责声明——那是没读 README 的表现。素材没提到的功能、性能数字、对比结论、适用场景一律不许写，也不要把“常识推断”当素材事实来写（例如把 “C/C++” 推成“CPU 原生加速”、把 “workflow” 推成“可视化编排”、给只列出部分模型的仓库补上没提到的模型名）。当素材不足以支撑 problem/highlights 时，就写保守或留空，宁可少写也不要编造。\n\n写作要求：summary 原则上控制在 40~90 个中文字符之间（按中文字数计）；素材确实单薄时允许更短，但任何情况下都不得为凑字数而添加材料外信息。如果内容较多，请拆成 2 个短句并尽早使用句号收束，切忌写成一句超过 90 字的超长单句，也不要用分号硬凑；每一条文案语意完整、自然收尾，禁止用省略号或写到一半截断；禁止‘这是一个/该项目/本文’式的空洞开头。summary 会被用于向量化语义检索，请自然融入所属领域与技术关键词（如 RAG、向量数据库、k8s、编译器），不要写泛泛的套话。"
 
     if kind == "article":
         head = f"你是技术情报整理助手，负责把技术文章整理成结构化的中文技术卡片。\n\n下面有 {len(items)} 篇文章。请为每篇输出一个 JSON 对象，字段如下："

@@ -9,6 +9,7 @@ import type { components } from '../../shared/api/schema';
  */
 
 export type RegisterRequest = components['schemas']['RegisterRequest'];
+export type RegisterResponse = components['schemas']['RegisterResponse'];
 export type LoginRequest = components['schemas']['LoginRequest'];
 export type TokenResponse = components['schemas']['TokenResponse'];
 export type RefreshTokenResponse = components['schemas']['RefreshTokenResponse'];
@@ -28,9 +29,9 @@ export type AuthSessionItem = components['schemas']['AuthSessionItem'];
 export type AuthSessionListResponse = components['schemas']['AuthSessionListResponse'];
 export type SessionRevokeResponse = components['schemas']['SessionRevokeResponse'];
 
-/** POST /auth/register —— 注册成功即进入登录态 */
-export function register(body: RegisterRequest): Promise<TokenResponse> {
-  return api.post<TokenResponse>('/auth/register', body);
+/** POST /auth/register —— 创建账号并发送验证邮件；确认邮箱后才能登录 */
+export function register(body: RegisterRequest): Promise<RegisterResponse> {
+  return api.post<RegisterResponse>('/auth/register', body);
 }
 
 /** POST /auth/login —— 邮箱或用户名 + 密码 */
@@ -107,9 +108,9 @@ export function confirmEmail(body: EmailConfirmRequest): Promise<SimpleMessageRe
   return api.post<SimpleMessageResponse>('/auth/email/confirm', body);
 }
 
-/** POST /auth/email/resend —— 重发确认邮件（需登录；确认邮件丢了的唯一补救入口） */
-export function resendVerificationEmail(): Promise<SimpleMessageResponse> {
-  return api.post<SimpleMessageResponse>('/auth/email/resend');
+/** POST /auth/email/resend —— 重发验证邮件（匿名可用；验证邮件丢了的唯一补救入口） */
+export function resendVerificationEmail(email: string): Promise<SimpleMessageResponse> {
+  return api.post<SimpleMessageResponse>('/auth/email/resend', { email });
 }
 
 /** GET /auth/sessions —— 登录设备列表（与 /me/sessions 的学习记录不同） */

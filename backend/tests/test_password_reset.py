@@ -20,6 +20,7 @@ from src.models.engagement import UserActivity
 from src.models.learning import ChatMessage, LearningSession
 from src.models.notification import EmailOutbox
 from src.models.user import User
+from tests._auth_helpers import register_and_login
 
 pytestmark = pytest.mark.skipif(
     not is_database_configured(),
@@ -52,9 +53,7 @@ def _hdr(access_token: str) -> dict:
 
 
 def _register(client) -> dict:
-    resp = client.post("/api/v1/auth/register", json=_payload())
-    assert resp.status_code == 201, resp.text
-    return resp.json()
+    return register_and_login(client, _payload())
 
 
 def _forgot(client, email: str):
@@ -215,6 +214,35 @@ def test_reset_token_is_single_use(anonymous_client):
     )
     assert second.status_code == 400
     assert second.json()["code"] == "RESET_TOKEN_INVALID"
+
+
+def test_consume_token_is_atomic_under_concurrent_reads(anonymous_client):
+    """两个并发请求都先读到未用令牌，原子核销时只有一个能成功。
+
+    resolve_token 是普通 select：模拟两个事务在同一瞬间都通过校验（使用在写密码
+    之前完成核验），随后各自 consume_token。数据库层 `WHERE used_at IS NULL` 只让
+    第一个 UPDATE 命中（rowcount=1），第二个 rowcount=0 —— 这才是真正的一次性。
+    """
+    from src.services.password_reset_service import consume_token, resolve_token
+
+    registered = _register(anonymous_client)
+    email = registered["user"]["email"]
+    _forgot(anonymous_client, email)
+    token = _latest_reset_token(email)
+
+    factory = get_session_factory()
+    with factory() as session_a, factory() as session_b:
+        # 两个事务都在核销前读到「令牌有效」（并发窗口）
+        assert resolve_token(session_a, token) is not None
+        assert resolve_token(session_b, token) is not None
+
+        first = consume_token(session_a, token)
+        session_a.commit()
+        second = consume_token(session_b, token)
+        session_b.commit()
+
+    assert first is True
+    assert second is False, "并发第二个请求不该也能核销同一个令牌"
 
 
 def test_expired_reset_token_is_rejected(monkeypatch, anonymous_client):

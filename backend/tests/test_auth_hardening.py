@@ -22,6 +22,7 @@ from src.core.config import settings
 from src.core.db import get_session_factory, is_database_configured
 from src.models.engagement import UserActivity
 from src.models.user import User
+from tests._auth_helpers import mark_email_verified, register_and_login
 
 pytestmark = pytest.mark.skipif(
     not is_database_configured(),
@@ -275,6 +276,7 @@ def test_login_success_clears_failure_counter(monkeypatch, anonymous_client, fak
 
     payload = _payload()
     anonymous_client.post("/api/v1/auth/register", json=payload)
+    mark_email_verified(payload["email"])
 
     for _ in range(2):
         anonymous_client.post(
@@ -301,6 +303,62 @@ def test_login_success_clears_failure_counter(monkeypatch, anonymous_client, fak
     assert still_401.status_code == 401, still_401.text
 
 
+def test_login_alias_shares_lockout_bucket(monkeypatch, anonymous_client, fake_redis):
+    """email 触发锁定后，换同一账号的 username（哪怕密码正确）也必须被拒。
+
+    回归此前按用户输入标识分桶的漏洞：email 与 username 是同一个账号的两个
+    别名，若各自分桶就是两份独立的撞库配额，换标识即可绕开锁定。
+    """
+    monkeypatch.setattr(settings, "login_max_failures", 3)
+    monkeypatch.setattr(settings, "login_lockout_minutes", 15)
+
+    payload = _payload()
+    assert (
+        anonymous_client.post("/api/v1/auth/register", json=payload).status_code == 201
+    )
+
+    for _ in range(3):
+        resp = anonymous_client.post(
+            "/api/v1/auth/login",
+            json={"identifier": payload["email"], "password": "Wr0ng-Passw0rd"},
+        )
+        assert resp.status_code == 401
+
+    # 若别名各自分桶，这里会是一次全新尝试 → 200；共用桶则命中锁定 → 429
+    by_username = anonymous_client.post(
+        "/api/v1/auth/login",
+        json={"identifier": payload["username"], "password": PASSWORD},
+    )
+    assert by_username.status_code == 429, by_username.text
+    assert by_username.json()["code"] == "RATE_LIMITED"
+
+
+def test_login_failures_accumulate_across_aliases(
+    monkeypatch, anonymous_client, fake_redis
+):
+    """失败计数跨别名累计：email 错 2 次 + username 错 1 次即触顶锁定。"""
+    monkeypatch.setattr(settings, "login_max_failures", 3)
+
+    payload = _payload()
+    anonymous_client.post("/api/v1/auth/register", json=payload)
+
+    for identifier in (payload["email"], payload["email"], payload["username"]):
+        resp = anonymous_client.post(
+            "/api/v1/auth/login",
+            json={"identifier": identifier, "password": "Wr0ng-Passw0rd"},
+        )
+        assert resp.status_code == 401
+
+    # 累计到 3 次（同一 user 桶），第 4 次无论用哪个别名都被锁
+    assert (
+        anonymous_client.post(
+            "/api/v1/auth/login",
+            json={"identifier": payload["email"], "password": "Wr0ng-Passw0rd"},
+        ).status_code
+        == 429
+    )
+
+
 # ==================== 登录的人机校验时机 ====================
 
 
@@ -317,6 +375,7 @@ def test_login_requires_captcha_only_after_failure(
         json={**payload, "captcha_token": GOOD_CAPTCHA},
     )
     assert registered.status_code == 201, registered.text
+    mark_email_verified(payload["email"])
 
     # 首次登录（尚无失败记录）：不要求人机校验，直接走到密码校验
     first = anonymous_client.post(
@@ -368,8 +427,7 @@ def test_login_requires_captcha_only_after_failure(
 def test_password_change_rejects_password_matching_identity(anonymous_client):
     """改密能拿到用户名/邮箱，因此做一次「密码不得与身份重合」的完整校验（400）。"""
     payload = _payload()
-    registered = anonymous_client.post("/api/v1/auth/register", json=payload)
-    access = registered.json()["access_token"]
+    access = register_and_login(anonymous_client, payload)["access_token"]
 
     new_password = f"{payload['username']}zqzq"
     resp = anonymous_client.post(

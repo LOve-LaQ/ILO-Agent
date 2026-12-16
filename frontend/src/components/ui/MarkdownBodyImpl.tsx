@@ -17,6 +17,27 @@ export interface MarkdownBodyProps {
    * 而这段内容完全不受我们控制。对话气泡等自有内容保持默认开启。
    */
   allowImages?: boolean;
+  /**
+   * 相对链接的绝对基址（如 `https://github.com/o/r/blob/HEAD/docs/`）。
+   *
+   * README 里的 `[简体中文](README_CN.md)`、`[文档](docs/guide.md)` 都是相对路径；
+   * 不解析的话浏览器会按当前站点解析成 `iloknowledge.cn/README_CN.md` —— 直接 404
+   * 一个 JSON 错误。给了基址就解析到 GitHub 对应文件，并在新标签页打开。
+   */
+  linkBase?: string;
+}
+
+/** 把相对 href 解析到 linkBase；绝对地址、协议相对地址与页内锚点原样返回 */
+function resolveHref(href: string | undefined, linkBase: string | undefined): string | undefined {
+  if (!href || !linkBase) return href;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href) || href.startsWith('//') || href.startsWith('#')) {
+    return href;
+  }
+  try {
+    return new URL(href, linkBase).toString();
+  } catch {
+    return href;
+  }
 }
 
 /**
@@ -33,13 +54,30 @@ export interface MarkdownBodyProps {
  * 由 `MarkdownBody` 门面用 `React.lazy` 动态加载，静态 import 链在此断开，首屏不再
  * modulepreload 这 96KB。改动实现时请勿把它挪回门面文件。
  */
-export default function MarkdownBodyImpl({ content, allowImages = true }: MarkdownBodyProps) {
+export default function MarkdownBodyImpl({
+  content,
+  allowImages = true,
+  linkBase,
+}: MarkdownBodyProps) {
   // 关掉图片时连 `<picture>` 一起去掉：它本身不渲染内容，留着只会剩下空的 source 节点
-  const components = allowImages
-    ? undefined
-    : ({ img: () => null, picture: () => null } satisfies ComponentProps<
-        typeof ReactMarkdown
-      >['components']);
+  const components: NonNullable<ComponentProps<typeof ReactMarkdown>['components']> = {};
+  if (!allowImages) {
+    components.img = () => null;
+    components.picture = () => null;
+  }
+  if (linkBase) {
+    components.a = ({ href, node: _node, ...props }) => {
+      const resolved = resolveHref(href, linkBase);
+      const rewritten = resolved !== href;
+      return (
+        <a
+          {...props}
+          href={resolved}
+          {...(rewritten ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
+        />
+      );
+    };
+  }
 
   // 挂上 rehype-raw 的代价见 `looksLikeHtmlBlock`：任何 `<xxx>` 都会被当标签，
   // 所以只在确实有 README 块级 HTML 时才开，避免吃掉 `vector<int>` 这类正文。

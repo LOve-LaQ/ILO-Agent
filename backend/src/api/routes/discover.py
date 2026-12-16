@@ -22,14 +22,13 @@ import uuid
 import redis as redis_lib
 from loguru import logger
 
-from src.api.deps import CurrentUser, OptionalUser
+from src.api.deps import AdminUser, CurrentUser, OptionalUser
 from src.core.config import settings
 from src.core.errors import ERROR_RESPONSES, ILOException
 from src.core.net import client_ip, rate_limit_key
 from src.core.rate_limit import (
     CARD_CONTENT_IP,
     CARD_DIGEST_IP,
-    DISCOVER_REFRESH_IP,
     NEWS_IP,
     RANKING_IP,
     SEARCH_IP,
@@ -45,10 +44,9 @@ from src.schemas.discover import (
     RankingResponse,
     SearchResponse,
     SimilarResponse,
-    TaggedNewsResponse,
+    SourceListResponse,
     TaskAcceptedResponse,
     TaskProgressResponse,
-    TrendingResponse,
 )
 from src.services import task_runner
 from src.services.activity_service import log_activity_async
@@ -150,6 +148,7 @@ FALLBACK_ARTICLES = [
         "tags": ["ai_ml", "RAG"],
         "core_concepts": ["retrieval", "embedding", "vector-db"],
         "source": "Hacker News",
+        "source_platform": "hackernews",
         "score": 480,
         "comments": 96,
         "published_at": "2026-09-10T08:00:00Z"
@@ -162,6 +161,7 @@ FALLBACK_ARTICLES = [
         "tags": ["database", "PostgreSQL"],
         "core_concepts": ["OLTP", "WAL", "concurrency"],
         "source": "dev.to",
+        "source_platform": "devto",
         "score": 275,
         "comments": 54,
         "published_at": "2026-09-09T14:30:00Z"
@@ -174,6 +174,7 @@ FALLBACK_ARTICLES = [
         "tags": ["frontend", "TypeScript"],
         "core_concepts": ["conditional-types", "branded-types"],
         "source": "Lobsters",
+        "source_platform": "lobsters",
         "score": 210,
         "comments": 38,
         "published_at": "2026-09-08T09:15:00Z"
@@ -187,10 +188,89 @@ _POOL_FACTOR = 4
 _POOL_MIN = 12
 
 
+# ==================== 文章来源筛选 ====================
+
+# 单次最多勾选多少个来源：再多筛选条横向滚动也没意义，超长参数还会撑大过滤条件
+MAX_ARTICLE_SOURCES = 8
+
+# 非实验室平台的展示名。实验室（lab_*）从 LAB_FEEDS 现取，不在这里重复维护。
+_PLATFORM_LABELS = {
+    "hackernews": "Hacker News",
+    "lobsters": "Lobsters",
+    "devto": "dev.to",
+    "stackoverflow": "Stack Overflow",
+    "hf_papers": "Hugging Face Papers",
+}
+
+_source_labels_cache: Optional[Dict[str, str]] = None
+
+
+def source_labels() -> Dict[str, str]:
+    """来源平台键 -> 展示名（进程内只构建一次）
+
+    键就是 payload 里的 `source_platform`：抓取层早已写好，历史卡片也带，
+    所以筛选不需要回填数据、不需要新字段。
+    """
+    global _source_labels_cache
+    if _source_labels_cache is None:
+        from src.modules.discovery.lab_blog_fetcher import LAB_FEEDS
+
+        labels = {f"lab_{feed.key}": feed.name for feed in LAB_FEEDS}
+        labels.update(_PLATFORM_LABELS)
+        _source_labels_cache = labels
+    return _source_labels_cache
+
+
+def parse_source_filter(raw: Optional[str]) -> List[str]:
+    """解析 `sources=lab_openai,lab_xai` 这类参数
+
+    未知来源直接 422 而不是静默忽略：前端选项由 `/articles/sources` 下发，
+    传了不存在的键说明调用方硬编码了名单 —— 静默忽略会让这种错长期潜伏
+    （页面看着正常，只是永远少几条内容）。
+    """
+    if not raw:
+        return []
+    keys: List[str] = []
+    for chunk in raw.split(","):
+        key = chunk.strip()
+        if key and key not in keys:
+            keys.append(key)
+    if not keys:
+        return []
+    if len(keys) > MAX_ARTICLE_SOURCES:
+        raise ILOException(
+            "ARTICLE_SOURCES_TOO_MANY",
+            f"最多选择 {MAX_ARTICLE_SOURCES} 个来源",
+            status_code=422,
+        )
+    known = source_labels()
+    unknown = [key for key in keys if key not in known]
+    if unknown:
+        raise ILOException(
+            "ARTICLE_SOURCE_UNKNOWN",
+            "来源不存在",
+            status_code=422,
+            detail={"unknown": unknown},
+        )
+    return keys
+
+
 async def _personalized_items(
-    kb, user, limit: int, deadline: Optional[float] = None
+    kb,
+    user,
+    limit: int,
+    deadline: Optional[float] = None,
+    item_type: str = "repo",
+    sources: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """登录且画像可用时按兴趣相似度取一批卡片；否则返回 []（调用方回退随机）
+
+    `sources` 是来源平台白名单（`source_platform` 的取值）。传了它就只在
+    这些来源里排序取样 —— 筛选是**硬约束**，不能靠排序权重的软影响实现：
+    用户勾了「OpenAI」还看到 Anthropic，筛选条就失去了意义。
+
+    `item_type` 决定候选池范围（repo / article）：`kb.candidate_pool` 的缓存键含
+    item_type，所以两种内容各有独立候选池，不会互相串结果。
 
     是 `async def` 而非同步函数：内部 `build_user_profile`（DB + Redis + Qdrant）
     与 `candidate_points`（Qdrant scroll）都是同步 IO，必须卸载到线程池。
@@ -215,13 +295,34 @@ async def _personalized_items(
         pool_size = max(limit * _POOL_FACTOR, _POOL_MIN)
         # 候选池带进程内缓存（命中时不碰 Qdrant），但仍然只能在 to_thread 里调用：
         # 未命中时会真的发一次带向量的 scroll（~450ms），裸调会独占事件循环。
-        pool = await asyncio.to_thread(kb.candidate_pool, item_type="repo")
+        pool = await asyncio.to_thread(kb.candidate_pool, item_type=item_type)
+        wanted = set(sources or [])
         if pool is not None:
+            if wanted:
+                # 先按来源裁池再排序：把筛选放在排序之后的「取 limit 条再过滤」
+                # 是错的 —— 筛掉的都是已占用的名额，用户勾一个源就只剩一两条。
+                keep = [
+                    i
+                    for i, payload in enumerate(pool["payloads"])
+                    if (payload.get("source_platform") or "") in wanted
+                ]
+                if not keep:
+                    return []
+                # 矩阵按行跟随 payloads，必须同一套下标裁，否则向量和卡片错位
+                pool = {**pool, "payloads": [pool["payloads"][i] for i in keep], "matrix": pool["matrix"][keep]}
             # 快速通道：矩阵乘一次算完 500 条余弦（~1ms），不做 Python 逐条装箱
             ranked = rank_pool(pool["payloads"], pool["matrix"], profile, pool_size)
         else:
             # 无 numpy / 池构建失败：回到逐条排序，语义相同只是慢
-            candidates = await asyncio.to_thread(kb.candidate_points, item_type="repo")
+            candidates = await asyncio.to_thread(
+                kb.candidate_points, item_type=item_type
+            )
+            if wanted:
+                candidates = [
+                    c
+                    for c in candidates
+                    if ((c.get("payload") or {}).get("source_platform") or "") in wanted
+                ]
             ranked = rank_candidates(candidates, profile, pool_size)
 
         if len(ranked) <= limit:
@@ -232,6 +333,34 @@ async def _personalized_items(
     except Exception as e:  # noqa: BLE001 - 个性化失败必须不影响首屏可用
         logger.warning(f"[WARN] 个性化排序失败，回退随机: {e}")
         return []
+
+
+async def _prepend_pinned(
+    kb,
+    items: List[Dict[str, Any]],
+    limit: int,
+    item_type: str,
+    sources: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """把管理员置顶的卡片放到最前（去重后截断到 limit 条）
+
+    置顶与筛选是「与」关系：勾了 OpenAI 来源时只置顶 OpenAI 的卡片，否则会打破
+    「来源筛选是硬约束」的承诺。取不到置顶卡片只记日志，不影响正常返回。
+    """
+    try:
+        pinned = await asyncio.to_thread(
+            kb.pinned_cards, item_type=item_type, sources=sources, limit=limit
+        )
+    except Exception as e:  # noqa: BLE001 - 置顶是运营增强，失败不该影响首屏
+        logger.warning(f"[WARN] 读取置顶卡片失败: {e}")
+        return items
+    if not pinned:
+        return items
+    pinned_ids = {str(p.get("id")) for p in pinned}
+    merged = list(pinned) + [
+        item for item in items if str(item.get("id")) not in pinned_ids
+    ]
+    return merged[:limit]
 
 
 @router.get(
@@ -274,6 +403,7 @@ async def get_recommended_news(
             kb, user, limit, deadline=getattr(request.state, "deadline", None)
         )
         items = personalized or await asyncio.to_thread(kb.sample, limit, item_type="repo")
+        items = await _prepend_pinned(kb, items, limit, "repo")
     except Exception as e:
         logger.warning(f"[WARN] 知识库不可用: {e}")
 
@@ -348,6 +478,7 @@ async def _start_collect_task(
     kind: str,
     params: Dict[str, Any],
     runner: Callable[[task_runner.TaskState], Awaitable[None]],
+    reuse_when_busy: bool = False,
 ) -> Dict[str, Any]:
     """抢锁 → 建任务 → 起后台执行，返回受理响应体
 
@@ -368,6 +499,28 @@ async def _start_collect_task(
         task_runner.acquire, _REFRESH_SCOPE, subject, task_id=task_id
     )
     if holder is not None:
+        # 管理员通道：重复点击直接**复用**正在跑的任务（202 + reused=True），不报 409。
+        # 【为什么不干脆放开锁】两次并发真的起来，会各开一条采集批次，其中一条
+        # 立刻变成永远 running 的孤儿，把「最近一次采集成没成」彻底搞乱 ——
+        # 这是数据完整性问题，不是「限制」。复用既满足「不拦我」，又不破坏批次真相。
+        if reuse_when_busy:
+            running = task_runner.get_task(holder)
+            stage = running.stage if running is not None else "queued"
+            # kind 必须取 holder 实际在跑的任务：/refresh 与 /refresh-articles
+            # 共用一把锁，管理员在仓库采集未结束时触发文章采集，会复用那条 repo
+            # 任务。若返回本次入参的 "article"，前端显示「文章采集中」而实际跑的是
+            # 仓库，随后轮询接口又按批次表返回 repo —— 前后自相矛盾。
+            actual_kind = running.kind if running is not None else kind
+            logger.info(f"event=task_reused holder={holder} subject={subject}")
+            return {
+                "task_id": holder,
+                "kind": actual_kind,
+                "status": "running",
+                "stage": stage,
+                "stage_label": task_runner.STAGE_LABELS.get(stage, stage),
+                "poll_url": _poll_url(holder),
+                "reused": True,
+            }
         logger.info(f"event=task_rejected reason=duplicate holder={holder}")
         raise ILOException(
             "TASK_ALREADY_RUNNING",
@@ -397,6 +550,7 @@ def _apply_result(state: task_runner.TaskState, result: Any) -> None:
     state.new_count = int(result.new_count or 0)
     state.skipped_count = int(result.skipped_count or 0)
     state.failed_count = int(result.failed_count or 0)
+    state.stats = getattr(result, "stats", None)
     if result.message:
         state.message = result.message
     if state.status == "partial" and not state.message:
@@ -408,25 +562,30 @@ def _apply_result(state: task_runner.TaskState, result: Any) -> None:
         )
 
 
+# 【为什么没有限流依赖】这个入口现在是**管理员专属**，唯一的调用者就是运维本人：
+# 对着自己人再按 IP 配一个每小时 N 次的配额，只会在他连续补数据时挡路。需要恢复
+# 防护时把 `dependencies=[Depends(rate_limit(DISCOVER_REFRESH_IP))]` 加回来即可
+# （DISCOVER_REFRESH_IP 规则仍保留在 core/rate_limit.py）。
 @router.post(
     "/refresh",
     response_model=TaskAcceptedResponse,
     status_code=202,
-    dependencies=[Depends(rate_limit(DISCOVER_REFRESH_IP))],
 )
 async def refresh_news(
     request: Request,
-    user: OptionalUser,
+    user: AdminUser,
     limit: int = Query(50, ge=1, le=100),
     force: bool = False,
 ) -> Dict[str, Any]:
     """提交一次 GitHub 热门仓库抓取任务，**立即返回**（202）
 
+    - **管理员专属**：一次调用 = 数十次 LLM 摘要，是成本最高的入口，只允许运维触发；
+      未登录 401，普通用户 403（边界在后端，前端隐藏按钮只是体验优化）
     - force=True 时忽略去重，对抓到的仓库全部重新摘要并覆盖写入（用于升级摘要规范/向量）
     - 抓取过程统一走 collection_service：批次、溯源记录、去重真相源都落在 PostgreSQL，
-      未登录也允许触发（demo 场景），此时批次不记操作人
+      批次记录的操作人即当前管理员
     - limit 限定 1..100：上游翻页上限 10 页 × per_page 100，但单次请求不该任意放大，
-      否则匿名调用方就能用一次请求把外部 API 与 LLM 成本推到上限
+      否则一次误操作就能把外部 API 与 LLM 成本推到上限
 
     【为什么是异步】抓取 + 多批摘要整条链路要 1~3 分钟，同步执行会被浏览器与
     反向代理先超时切断 —— 用户看到网络错误并重试，而服务端还在继续抓取和调用
@@ -435,9 +594,9 @@ async def refresh_news(
     **边界**：任务跑在当前进程的事件循环里，多 worker 部署时需要换成外部队列
     （幂等锁已在 Redis 上，不会因此重复触发）。
 
-    【并发触发】同一主体（登录用户 / 匿名 IP）同时只允许一个抓取任务，重复提交
-    返回 409 并在 detail 里带上正在跑的那个 task_id —— 前端据此接着看进度，而不是
-    傻等或报错。
+    【并发触发】同一主体重复提交不再返回 409：直接复用正在跑的那个任务
+    （202 + `reused=true`），前端拿同一个 task_id 看进度即可。这样管理员连点几下
+    既不会被拦，也不会并发开出两条采集批次。
 
     【功能开关】`discover_refresh` 关闭时直接 503：这是成本最高的入口
     （一次调用 = 数十次 LLM 摘要），管理员需要一个能立刻止血的物理开关。
@@ -448,11 +607,12 @@ async def refresh_news(
         user=user,
         kind="repo",
         params={"limit": limit, "force": force},
+        reuse_when_busy=True,
         runner=lambda state: _execute_refresh_repos(
             state,
             limit=limit,
             force=force,
-            operator_user_id=user.id if user is not None else None,
+            operator_user_id=user.id,
         ),
     )
 
@@ -541,22 +701,95 @@ async def _execute_refresh_repos(
         await fetcher.close()
 
 
-@router.get("/articles", response_model=CardListResponse)
-async def get_recommended_articles(limit: int = 3) -> Dict[str, Any]:
+@router.get("/articles/sources", response_model=SourceListResponse)
+async def get_article_sources() -> Dict[str, Any]:
     """
-    获取推荐文章列表（从知识库随机抽取 type=article，实现「换一批」秒回）
+    文章可筛选的来源列表（公司 / 平台 + 各自条数）
 
-    与 /news 一致的降级契约：知识库不可用/为空时回退到内置示例文章，
-    用 source 字段区分来源（knowledge_base | sample），不再抛 503。
+    选项**由后端下发**，前端不维护公司名单：源清单写在 `LAB_FEEDS` 里，
+    加一个 feed 就自动出现在筛选条上，前端零改动。
+
+    计数来自知识库的真实聚合，不是「所有登记过的源」——某个源连续抓取失败时
+    不该还摆着一个点了必然空页的按钮。
+    """
+    labels = source_labels()
+    try:
+        from src.modules.discovery.tech_knowledge import get_knowledge_base
+
+        kb = await asyncio.to_thread(get_knowledge_base)
+        rows = await asyncio.to_thread(kb.source_counts, "article")
+    except Exception as e:  # 知识库不可用不该让筛选条整块消失
+        logger.warning(f"[WARN] 来源聚合失败，返回登记表: {e}")
+        rows = []
+
+    items = [
+        {
+            "key": row["source_platform"],
+            "name": labels.get(row["source_platform"], row["source_platform"]),
+            "count": row["count"],
+        }
+        for row in rows
+        # 只下发白名单内的来源：历史卡片可能来自已下线的 feed，若把这类 key
+        # 下发给前端，用户点了会被 parse_source_filter 以 422 拒绝 —— 筛选条
+        # 显示一个永远点不通的胶囊。计数口径仍以知识库真实聚合为准。
+        if row.get("source_platform") and row["source_platform"] in labels
+    ]
+    # 知识库为空 / 不可用时退到内置示例文章的真实来源，筛选条仍有内容可选
+    if not items:
+        counter: Dict[str, int] = {}
+        for item in FALLBACK_ARTICLES:
+            platform = item.get("source_platform")
+            if platform:
+                counter[platform] = counter.get(platform, 0) + 1
+        items = [
+            {"key": key, "name": labels.get(key, key), "count": count}
+            for key, count in counter.items()
+        ]
+
+    return {"items": items, "count": len(items)}
+
+
+@router.get("/articles", response_model=CardListResponse)
+async def get_recommended_articles(
+    request: Request,
+    user: OptionalUser,
+    limit: int = Query(3, ge=1, le=100),
+    sources: Optional[str] = Query(
+        None,
+        max_length=300,
+        description="来源过滤，逗号分隔的 source_platform（如 lab_openai,lab_xai）；不传为全部",
+    ),
+) -> Dict[str, Any]:
+    """
+    获取推荐文章列表（登录且有画像时按兴趣排序，否则随机抽取 type=article）
+
+    与 /news 完全一致的个性化与降级契约：未登录、新用户、知识库不可用都回退
+    随机抽样，`source` 保持 knowledge_base；知识库为空再退到内置示例文章
+    （source=sample），不再抛 503。前端不需要感知差异。
 
     ## 参数
-    - limit: 返回数量限制（默认 3）
+    - limit: 返回数量限制（1-100，默认 3）
+    - sources: 来源过滤，逗号分隔；未知来源返回 422 `ARTICLE_SOURCE_UNKNOWN`
     """
+    wanted = parse_source_filter(sources)
     try:
         from src.modules.discovery.tech_knowledge import get_knowledge_base
         kb = await asyncio.to_thread(get_knowledge_base)
-        items = await asyncio.to_thread(kb.sample, limit, item_type="article")
-        total = await asyncio.to_thread(kb.count, "article")
+        total = await asyncio.to_thread(kb.count, "article", wanted)
+        personalized = await _personalized_items(
+            kb,
+            user,
+            limit,
+            deadline=getattr(request.state, "deadline", None),
+            item_type="article",
+            sources=wanted,
+        )
+        items = personalized or await asyncio.to_thread(
+            kb.sample, limit, item_type="article", sources=wanted
+        )
+        items = await _prepend_pinned(
+            kb, items, limit, "article", sources=wanted
+        )
         if items:
             return {
                 "items": items,
@@ -565,58 +798,80 @@ async def get_recommended_articles(limit: int = 3) -> Dict[str, Any]:
                 "has_more": total > limit,
                 "source": "knowledge_base",
             }
+    except ILOException:
+        raise
     except Exception as e:
         logger.warning(f"[WARN] 知识库不可用: {e}")
 
     # 知识库为空/不可用：回退内置示例文章（保证 demo 可用）
-    sample = FALLBACK_ARTICLES[:limit]
+    # 筛选态下示例数据也要过一遍来源，否则用户勾了 OpenAI 却收到 Hacker News 的文章
+    pool = [
+        item
+        for item in FALLBACK_ARTICLES
+        if not wanted or item.get("source_platform") in wanted
+    ]
+    sample = pool[:limit]
     return {
         "items": sample,
         "count": len(sample),
-        "total": len(FALLBACK_ARTICLES),
-        "has_more": len(FALLBACK_ARTICLES) > limit,
+        "total": len(pool),
+        "has_more": len(pool) > limit,
         "source": "sample",
     }
 
 
+# 同 /refresh：管理员专属入口，不再叠加 IP 配额（理由见 /refresh 上方注释）
 @router.post(
     "/refresh-articles",
     response_model=TaskAcceptedResponse,
     status_code=202,
-    dependencies=[Depends(rate_limit(DISCOVER_REFRESH_IP))],
 )
 async def refresh_articles(
     request: Request,
-    user: OptionalUser,
+    user: AdminUser,
     # per_platform 与 time_range 都会直接放大下游成本：前者决定每个平台抓多少条、
-    # 进而决定要跑多少次 LLM 摘要，后者决定平台侧的时间窗。匿名即可触发，若不给
-    # 上下界，一个 `per_platform=100000` 就能把抓取配额与 LLM 额度一次性打空。
+    # 进而决定要跑多少次 LLM 摘要，后者决定平台侧的时间窗。即使是管理员，也不给
+    # 无上界：一个 `per_platform=100000` 就能把抓取配额与 LLM 额度一次性打空。
     per_platform: int = Query(10, ge=1, le=30),
     time_range: str = Query("day", pattern="^(day|week|month)$"),
+    lab_per_feed: int = Query(3, ge=0, le=10, description="每个AI实验室源取几条，0=关闭"),
+    hf_papers: int = Query(5, ge=0, le=20, description="Hugging Face 每日论文取几条，0=关闭"),
     force: bool = False,
 ) -> Dict[str, Any]:
     """提交一次多平台技术文章抓取任务，**立即返回**（202）
 
+    - **管理员专属**：未登录 401、普通用户 403
+    - lab_per_feed：额外抓取 OpenAI / Anthropic / DeepMind / arXiv 等官方 feed；
+      设为 0 可关闭，省下这部分 LLM 摘要开销
+    - hf_papers：Hugging Face 每日论文（社区投票榜），0 可关闭
     - force=True 时忽略去重，对抓到的文章全部重新摘要并覆盖写入（用于升级摘要规范/向量）
     - 与 /refresh 共用 collection_service，一次调用 = 一条采集批次 + 每张卡片一条溯源记录
-    - 与 /refresh 共用同一 IP 节流桶：两者都是「触发外抓 + LLM 摘要」的成本放大面，
-      分开配额等于给同一件事开两条通道
     - 与 /refresh 共用 `discover_refresh` 开关：一条通道关掉、另一条还开着，
       等于开关形同虚设
-    - 与 /refresh 共用幂等锁：两条通道同时跑会重复占用同一批 LLM 配额
+    - 与 /refresh 共用幂等锁与「重复触发即复用」语义：两条通道同时跑会重复占用
+      同一批 LLM 配额
     """
     require_feature("discover_refresh")
     return await _start_collect_task(
         request=request,
         user=user,
         kind="article",
-        params={"per_platform": per_platform, "time_range": time_range, "force": force},
+        params={
+            "per_platform": per_platform,
+            "time_range": time_range,
+            "lab_per_feed": lab_per_feed,
+            "hf_papers": hf_papers,
+            "force": force,
+        },
+        reuse_when_busy=True,
         runner=lambda state: _execute_refresh_articles(
             state,
             per_platform=per_platform,
             time_range=time_range,
+            lab_per_feed=lab_per_feed,
+            hf_papers=hf_papers,
             force=force,
-            operator_user_id=user.id if user is not None else None,
+            operator_user_id=user.id,
         ),
     )
 
@@ -626,6 +881,8 @@ async def _execute_refresh_articles(
     *,
     per_platform: int,
     time_range: str,
+    lab_per_feed: int,
+    hf_papers: int,
     force: bool,
     operator_user_id: Optional[uuid.UUID] = None,
 ) -> None:
@@ -639,7 +896,13 @@ async def _execute_refresh_articles(
         "article",
         trigger=BATCH_TRIGGER_MANUAL,
         operator_user_id=operator_user_id,
-        params={"per_platform": per_platform, "time_range": time_range, "force": force},
+        params={
+            "per_platform": per_platform,
+            "time_range": time_range,
+            "lab_per_feed": lab_per_feed,
+            "hf_papers": hf_papers,
+            "force": force,
+        },
         batch_id=uuid.UUID(state.task_id),
     )
 
@@ -650,11 +913,20 @@ async def _execute_refresh_articles(
         result = await collect_items(
             kind="article",
             fetch=lambda: fetcher.fetch_articles(
-                per_platform=per_platform, time_range=time_range
+                per_platform=per_platform,
+                time_range=time_range,
+                lab_per_feed=lab_per_feed,
+                hf_papers=hf_papers,
             ),
             store=kb.upsert,
             trigger=BATCH_TRIGGER_MANUAL,
-            params={"per_platform": per_platform, "time_range": time_range, "force": force},
+            params={
+                "per_platform": per_platform,
+                "time_range": time_range,
+                "lab_per_feed": lab_per_feed,
+                "hf_papers": hf_papers,
+                "force": force,
+            },
             force=force,
             batch_id=batch_id,
             on_progress=state.advance,
@@ -714,6 +986,7 @@ async def get_collect_task(task_id: str) -> Dict[str, Any]:
         "new_count": batch["new_count"],
         "skipped_count": batch["skipped_count"],
         "failed_count": batch["failed_count"],
+        "stats": batch.get("stats"),
         "message": None,
         "error": batch["error"],
         "elapsed_ms": batch["elapsed_ms"],
@@ -859,7 +1132,11 @@ def _kb_ranking(limit: int) -> List[Dict[str, Any]]:
     from src.modules.discovery.tech_knowledge import get_knowledge_base
 
     kb = get_knowledge_base()
-    cards = [c for c in kb.all_cards() if c.get("type") == "repo" and c.get("stars")]
+    cards = [
+        c
+        for c in kb.all_cards()
+        if c.get("type") == "repo" and c.get("stars") and not c.get("hidden")
+    ]
     cards.sort(key=lambda c: int(c.get("stars") or 0), reverse=True)
 
     now = datetime.now(timezone.utc)
@@ -889,7 +1166,7 @@ def _kb_search(keyword: str, limit: int) -> List[Dict[str, Any]]:
     now = datetime.now(timezone.utc)
     matched: List[Dict[str, Any]] = []
     for card in kb.all_cards():
-        if card.get("type") != "repo":
+        if card.get("type") != "repo" or card.get("hidden"):
             continue
         haystack = " ".join(
             str(card.get(key) or "")
@@ -928,6 +1205,9 @@ async def _mark_explained(items: List[Dict[str, Any]]) -> None:
         return
     for item in items:
         card = known.get(item["card_id"]) or {}
+        # 已下架的卡片不再对外展示中文摘要，统一按「未解读」处理
+        if card.get("hidden"):
+            card = {}
         item["has_explanation"] = bool(card)
         item["summary_cn"] = card.get("summary") or card.get("one_liner") or None
 
@@ -1214,47 +1494,6 @@ async def search_repositories(
         "fetched_at": payload.get("fetched_at"),
         "languages": language_options(),
         "note": note,
-    }
-
-
-@router.get("/trending", response_model=TrendingResponse)
-async def get_trending_news() -> Dict[str, Any]:
-    """
-    获取热门趋势（按热度排序）
-
-    来源：GitHub Trending, Hacker News
-    """
-    # 按日期降序模拟热度
-    sorted_news = sorted(
-        FALLBACK_NEWS,
-        key=lambda x: x.get("created_at", ""),
-        reverse=True
-    )
-
-    return {
-        "items": sorted_news[:5],
-        "updated_at": "2026-09-03T08:00:00Z"
-    }
-
-
-@router.get("/by-tag/{tag}", response_model=TaggedNewsResponse)
-async def get_news_by_tag(tag: str, limit: int = 10) -> Dict[str, Any]:
-    """
-    根据标签过滤资讯
-
-    ## 示例
-    - GET /discover/by-tag/python
-    - GET /discover/by-tag/frontend
-    """
-    filtered = [
-        item for item in FALLBACK_NEWS
-        if tag.lower() in [t.lower() for t in item.get("tags", [])]
-    ][:limit]
-
-    return {
-        "tag": tag,
-        "items": filtered,
-        "count": len(filtered)
     }
 
 

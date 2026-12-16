@@ -184,9 +184,15 @@ def finish_batch(
     new_count: int = 0,
     skipped_count: int = 0,
     failed_count: int = 0,
+    stats: Optional[Dict[str, Any]] = None,
     error: Optional[str] = None,
 ) -> None:
-    """回填批次终态与计数"""
+    """回填批次终态与计数
+
+    stats 是「结果长什么样」的细分统计（如 README 富化的 target/filled）。
+    传 None 时保持库里原值不动吗？不 —— 直接写 None：批次只收尾一次，
+    收尾时不知道该写什么，就是这项观测本次不可得，留空比留旧值诚实。
+    """
     if batch_id is None or not is_database_configured():
         return
     try:
@@ -199,6 +205,7 @@ def finish_batch(
             batch.new_count = new_count
             batch.skipped_count = skipped_count
             batch.failed_count = failed_count
+            batch.stats = stats
             batch.error = error
             batch.finished_at = _now()
             session.commit()
@@ -244,6 +251,7 @@ def get_batch(batch_id: Union[uuid.UUID, str]) -> Optional[Dict[str, Any]]:
                 "new_count": batch.new_count,
                 "skipped_count": batch.skipped_count,
                 "failed_count": batch.failed_count,
+                "stats": batch.stats,
                 "error": batch.error,
                 "elapsed_ms": elapsed_ms,
                 "started_at": batch.started_at.isoformat() if batch.started_at else None,
@@ -586,22 +594,23 @@ def _content_payload(record: Optional[CollectionRecord], item_id: str) -> Dict[s
     }
 
 
-def _write_content_snapshot(item_id: str, content: str, meta: Dict[str, Any]) -> None:
+def _write_content_snapshot(
+    item_id: str, content: str, meta: Dict[str, Any], *, overwrite: bool = False
+) -> None:
     """把按需补抓的结果回写成快照。
 
-    条件带 `raw_content IS NULL`：并发打开同一张卡片时会各抓一次，但只有第一个
+    默认条件带 `raw_content IS NULL`：并发打开同一张卡片时会各抓一次，但只有第一个
     写入生效 —— 后到的不会把先落定的快照冲掉。
+
+    `overwrite=True` 只给「中文 README 回填」用：存量快照是英文版，探到中文版后需要
+    覆盖替换（这是唯一允许改写已定稿快照的场景）。
     """
     try:
         with get_session_factory()() as session:
-            session.execute(
-                update(CollectionRecord)
-                .where(
-                    CollectionRecord.item_id == item_id,
-                    CollectionRecord.raw_content.is_(None),
-                )
-                .values(raw_content=content, content_meta=meta)
-            )
+            stmt = update(CollectionRecord).where(CollectionRecord.item_id == item_id)
+            if not overwrite:
+                stmt = stmt.where(CollectionRecord.raw_content.is_(None))
+            session.execute(stmt.values(raw_content=content, content_meta=meta))
             session.commit()
     except Exception as e:  # noqa: BLE001 - 回写失败不影响本次返回
         logger.warning(f"[WARN] 回写原文快照失败: {item_id} - {e}")
@@ -871,6 +880,9 @@ class CollectResult:
     new_count: int = 0
     skipped_count: int = 0
     failed_count: int = 0
+    # 细分统计（当前只有 README 富化的 target/filled）。为 None 表示本次没做富化，
+    # 而不是「做了但全成功」—— 这两种情况在 UI 上要说得不一样。
+    stats: Optional[Dict[str, int]] = None
     message: Optional[str] = None
 
 
@@ -913,8 +925,9 @@ async def collect_items(
         persist: False 时既不落溯源记录也不写 Redis 标记。知识库不可用的降级
             路径必须传 False —— 卡片其实没进知识库，若标记为「已采集」，
             等知识库恢复后这批卡片会被永久跳过
-        enrich: 可选的富化钩子（如补 README 原文快照），在去重与摘要之后调用，
-            因此只作用于真正入库的新卡；抛异常只记警告，不影响采集主流程
+        enrich: 可选的富化钩子（如补 README 原文快照），在去重之后、摘要之前调用，
+            因此只作用于真正入库的新卡，且摘要 prompt 能读到 README 摘录；
+            抛异常只记警告，不影响采集主流程
         batch_id: 已开好的批次号。异步任务路径会先 `start_batch()` 拿到批次号，
             再把它同时当作任务 id 传进来 —— 这样「进度」和「终态真相」共用一个
             id，进程重启丢了内存进度时，前端仍能按同一个 id 查到批次结局
@@ -973,6 +986,18 @@ async def collect_items(
             new_items = [i for i in items if str(i.get("id")) not in already]
             skipped_count = fetched_count - len(new_items)
 
+        # 富化放在摘要之前：摘要 prompt 要读 README 摘录，很多仓库的 GitHub 描述
+        # 为空，只看一行描述只能写出「无描述、无法确定」的废话卡片。
+        # 富化仍只在去重之后执行：只为真正要入库的新卡付费，已采集卡片不重复抓。
+        if enrich is not None and new_items:
+            # 不报 total：这个阶段是逐条抓 README，没有「批」的概念，报个 0/N
+            # 只会让用户看到「已处理 0/1」卡住不动。前端此时用不确定态更诚实。
+            _progress("enriching")
+            try:
+                new_items = await enrich(new_items)
+            except Exception as e:  # noqa: BLE001 - 富化是锦上添花，不该让整批失败
+                logger.warning(f"[WARN] 卡片富化失败（不影响采集）: {e}")
+
         if summarize and new_items:
             _progress("summarizing", 0, len(new_items))
             try:
@@ -991,15 +1016,25 @@ async def collect_items(
                 # 判定，已摘要成功的照常入库，没摘要成的记为 failed 等下次重试。
                 logger.error(f"❌ 摘要环节异常({kind})，未摘要成的卡片将记为失败待重试: {e}")
 
-        # 富化放在去重与摘要之后：只为真正要入库的新卡付费，已采集卡片不重复抓
+        # 富化结果的可见化：只数「真正尝试过」的卡片。
+        # 分母不能按 `type == repo` 反推 —— 解析不出 owner/repo 的链接会被误算成
+        # 「抓失败了」，于是失败率永远不是 0，指标一旦常亮就没人再看它。
+        # 标记由 attach_readmes 打上，这里读完立刻 pop，不让它流到溯源记录或 Qdrant。
+        enrich_stats: Dict[str, int] = {}
         if enrich is not None and new_items:
-            # 不报 total：这个阶段是逐条抓 README，没有「批」的概念，报个 0/N
-            # 只会让用户看到「已处理 0/1」卡住不动。前端此时用不确定态更诚实。
-            _progress("enriching")
-            try:
-                new_items = await enrich(new_items)
-            except Exception as e:  # noqa: BLE001 - 富化是锦上添花，不该让整批失败
-                logger.warning(f"[WARN] 卡片富化失败（不影响采集）: {e}")
+            readme_target = 0
+            readme_filled = 0
+            for item in new_items:
+                if not item.pop("_readme_target", False):
+                    continue
+                readme_target += 1
+                if item.get("raw_content"):
+                    readme_filled += 1
+            if readme_target:
+                enrich_stats = {
+                    "readme_target": readme_target,
+                    "readme_filled": readme_filled,
+                }
 
         failed_count = 0
         _progress("storing", 0, len(new_items))
@@ -1065,6 +1100,7 @@ async def collect_items(
             new_count=len(new_items),
             skipped_count=skipped_count,
             failed_count=failed_count,
+            stats=enrich_stats or None,
             # 非异常路径也要留下原因：否则 failed 批次在库里只有状态没有理由，
             # 只能去翻日志才能知道「为什么全失败了」
             error=(
@@ -1076,6 +1112,11 @@ async def collect_items(
         logger.info(
             f"{'⚠️' if failed_count else '✅'} 采集完成({kind})：新增 {len(new_items)} 条，"
             f"跳过 {skipped_count} 条，失败 {failed_count} 条"
+            + (
+                f"，README 富化 {enrich_stats['readme_filled']}/{enrich_stats['readme_target']}"
+                if enrich_stats
+                else ""
+            )
         )
         return CollectResult(
             status=result_status,
@@ -1085,6 +1126,7 @@ async def collect_items(
             new_count=len(new_items),
             skipped_count=skipped_count,
             failed_count=failed_count,
+            stats=enrich_stats or None,
         )
     except Exception as e:  # noqa: BLE001 - 兜底：批次绝不能停在 running
         logger.error(f"❌ 采集编排异常({kind}): {e}")

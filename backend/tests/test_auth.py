@@ -7,6 +7,7 @@
 测试用户邮箱统一以 pytest_ 前缀创建，模块结束后清理。
 """
 
+import re
 import uuid
 
 import pytest
@@ -15,6 +16,7 @@ from sqlalchemy import delete, select
 from src.core.config import settings
 from src.core.db import get_session_factory, is_database_configured
 from src.models.engagement import UserActivity
+from src.models.notification import EmailOutbox
 from src.models.learning import ChatMessage, LearningSession
 from src.models.user import User
 
@@ -92,35 +94,61 @@ def _isolated_cookie_jar(anonymous_client):
 
 @pytest.fixture
 def registered(anonymous_client):
-    """注册一个用户，返回 (注册请求体, 原始响应, 响应体)"""
+    """注册 -> 用邮件里的真实令牌确认 -> 登录，返回 (请求体, 注册响应, 登录响应体)"""
     payload = _register_payload()
     response = anonymous_client.post("/api/v1/auth/register", json=payload)
     assert response.status_code == 201, response.text
-    return payload, response, response.json()
+
+    with get_session_factory()() as session:
+        outbox = (
+            session.execute(
+                select(EmailOutbox)
+                .where(
+                    EmailOutbox.to_email == payload["email"],
+                    EmailOutbox.purpose == "email_confirm",
+                )
+                .order_by(EmailOutbox.created_at.desc())
+            )
+            .scalars()
+            .first()
+        )
+    assert outbox is not None, "注册后必须落一封确认邮件"
+    match = re.search(r"token=([A-Za-z0-9_.\-]+)", outbox.body_text)
+    assert match, outbox.body_text
+    confirm = anonymous_client.post(
+        "/api/v1/auth/email/confirm", json={"token": match.group(1)}
+    )
+    assert confirm.status_code == 200, confirm.text
+
+    login = anonymous_client.post(
+        "/api/v1/auth/login",
+        json={"identifier": payload["email"], "password": PASSWORD},
+    )
+    assert login.status_code == 200, login.text
+    return payload, response, login.json()
 
 
 # ---------------------------------------------------------------- 注册
 
 
-def test_register_creates_user_and_logs_in(registered):
-    payload, response, body = registered
+def test_register_requires_email_verification_before_login(anonymous_client):
+    """注册只创建账号并发验证邮件：不签发 token、不种 Cookie，登录被 403 拦住。"""
+    payload = _register_payload()
+    response = anonymous_client.post("/api/v1/auth/register", json=payload)
+    assert response.status_code == 201, response.text
 
-    assert body["token_type"] == "bearer"
-    assert body["access_token"]
-    assert body["expires_in"] == settings.access_token_expire_minutes * 60
-    assert body["user"]["email"] == payload["email"]
-    assert body["user"]["username"] == payload["username"]
-    assert body["user"]["is_active"] is True
-    # 绝不能把密码或哈希回吐给客户端
-    assert "password" not in body["user"]
-    assert "password_hash" not in body["user"]
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["email"] == payload["email"]
+    assert "access_token" not in body
+    assert settings.refresh_cookie_name not in response.headers.get("set-cookie", "")
 
-    cookie = response.headers.get("set-cookie", "")
-    assert settings.refresh_cookie_name in cookie
-    assert "HttpOnly" in cookie
-    assert "samesite=lax" in cookie.lower()
-    # refresh Cookie 必须限定在认证接口路径下，不能随业务请求自动带上
-    assert "Path=/api/v1/auth" in cookie
+    blocked = anonymous_client.post(
+        "/api/v1/auth/login",
+        json={"identifier": payload["email"], "password": PASSWORD},
+    )
+    assert blocked.status_code == 403, blocked.text
+    assert blocked.json()["code"] == "EMAIL_NOT_VERIFIED"
 
 
 def test_user_row_is_persisted_with_bcrypt_hash(registered):
@@ -259,6 +287,37 @@ def test_refresh_without_cookie_is_401(anonymous_client):
     response = anonymous_client.post("/api/v1/auth/refresh")
     assert response.status_code == 401
     assert response.json()["code"] == "REFRESH_TOKEN_MISSING"
+
+
+def test_logout_with_rotated_old_token_revokes_new_session(anonymous_client, registered):
+    """拿已被轮换掉的旧 refresh token 登出，服务端必须撤销链尾的新会话。
+
+    旧实现只 revoke_by_jti(旧 jti)：旧行 revoked_at 非空 → 幂等短路 → 新会话仍
+    活跃。浏览器 Cookie 清了，但任何持有新 refresh 的人仍能换发 access。
+    """
+    from src.api.routes.auth import REFRESH_COOKIE_PATH
+
+    name = settings.refresh_cookie_name
+    r1 = anonymous_client.cookies.get(name)
+    assert r1
+
+    # R1 轮换出 R2：此时 cookie 里是 R2，R1 已 revoked 且 replaced_by_jti → R2
+    rotated = anonymous_client.post("/api/v1/auth/refresh")
+    assert rotated.status_code == 200, rotated.text
+    r2 = anonymous_client.cookies.get(name)
+    assert r2 and r2 != r1
+
+    # 模拟客户端仍持有旧 R1（多标签页在途请求 / 固定 Cookie 客户端）：把 cookie 设回 R1 登出
+    anonymous_client.cookies.set(name, r1, path=REFRESH_COOKIE_PATH)
+    logout = anonymous_client.post("/api/v1/auth/logout")
+    assert logout.status_code == 200, logout.text
+
+    # 用新 R2 换 access：旧实现的会话仍活着会成功（200），修复后必须失效
+    anonymous_client.cookies.clear()
+    anonymous_client.cookies.set(name, r2, path=REFRESH_COOKIE_PATH)
+    after = anonymous_client.post("/api/v1/auth/refresh")
+    assert after.status_code == 401, after.text
+    assert after.json()["code"] in {"TOKEN_INVALID", "SESSION_REVOKED", "REFRESH_TOKEN_INVALID"}
 
 
 def test_logout_clears_refresh_cookie(anonymous_client, registered):

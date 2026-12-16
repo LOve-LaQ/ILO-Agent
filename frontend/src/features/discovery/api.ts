@@ -6,6 +6,7 @@ import type {
   RankingWindow,
   SearchResponse,
   SearchSort,
+  SourceListResponse,
   TaskAcceptedResponse,
   TaskProgressResponse,
 } from '../../shared/types/card';
@@ -16,10 +17,35 @@ export const CARDS_PAGE_SIZE = 6;
 /** 抓取文章时每个平台抓取条数，与原 index.html 的 per_platform=8 保持一致 */
 const ARTICLES_PER_PLATFORM = 8;
 
-/** GET /discover/news | /discover/articles */
-export function fetchCards(tab: CardTab, limit: number = CARDS_PAGE_SIZE): Promise<CardListResponse> {
+/**
+ * 单次最多勾选多少个来源。
+ * 与后端 `MAX_ARTICLE_SOURCES` 一致：这里只为让「够 8 个后其余置灰」的交互成立，
+ * 真正的边界仍在后端（前端校验永远会和后端漂移）。
+ */
+export const MAX_ARTICLE_SOURCES = 8;
+
+/**
+ * GET /discover/news | /discover/articles
+ *
+ * `sources` 只在文章 tab 生效（来源筛选）：空数组等于不筛选，此时不拼参数，
+ * 让 URL 保持干净、也让 TanStack Query 的缓存键与「全部」共用同一个。
+ */
+export function fetchCards(
+  tab: CardTab,
+  limit: number = CARDS_PAGE_SIZE,
+  sources: readonly string[] = [],
+): Promise<CardListResponse> {
   const path = tab === 'article' ? '/discover/articles' : '/discover/news';
-  return api.get<CardListResponse>(`${path}?limit=${limit}`);
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (tab === 'article' && sources.length > 0) {
+    params.set('sources', sources.join(','));
+  }
+  return api.get<CardListResponse>(`${path}?${params.toString()}`);
+}
+
+/** GET /discover/articles/sources：文章筛选条的选项（由后端下发，前端不硬编码公司名单） */
+export function fetchArticleSources(): Promise<SourceListResponse> {
+  return api.get<SourceListResponse>('/discover/articles/sources');
 }
 
 /**

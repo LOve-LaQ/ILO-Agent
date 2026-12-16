@@ -19,6 +19,7 @@ from src.models.engagement import UserActivity
 from src.models.learning import ChatMessage, LearningSession
 from src.models.session import UserSession
 from src.models.user import User
+from tests._auth_helpers import register_and_login
 
 pytestmark = pytest.mark.skipif(
     not is_database_configured(),
@@ -48,9 +49,7 @@ def _hdr(access_token: str) -> dict:
 
 
 def _register(client) -> dict:
-    resp = client.post("/api/v1/auth/register", json=_payload())
-    assert resp.status_code == 201, resp.text
-    return resp.json()
+    return register_and_login(client, _payload())
 
 
 def _refresh_with(client, token: str):

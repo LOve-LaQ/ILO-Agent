@@ -144,6 +144,29 @@ def test_half_open_probe_failure_reopens_circuit(fake_redis, monkeypatch):
     assert cb.is_open(cb.LLM_CHAT) is True   # 立刻回到 OPEN
 
 
+def test_half_open_probe_failure_reopens_when_counter_expired(fake_redis, monkeypatch):
+    """真实时序：开放期内无人调 record_failure，计数键 TTL 先于开放期结束而过期。
+
+    旧实现只靠 `count >= threshold` 判断回 OPEN —— 探测失败时计数键已过期，
+    incr 得到全新的 1 < 阈值，熔断停在 HALF_OPEN 继续放真实调用。这里显式删掉
+    计数键模拟该时序，断言探测失败仍立刻回到 OPEN（靠 probe 令牌识别）。
+    """
+    monkeypatch.setattr(settings, "circuit_failure_threshold", 5)
+    monkeypatch.setattr(settings, "circuit_open_seconds", 30)
+    for _ in range(5):
+        cb.record_failure(cb.LLM_CHAT)
+    assert cb.is_open(cb.LLM_CHAT) is True  # OPEN
+
+    # 模拟开放期自然结束：计数键 TTL 到期（开放期内所有调用都被 is_open 降级）
+    failures_key, _, _ = cb._keys(cb.LLM_CHAT)
+    fake_redis.delete(failures_key)
+    _force_open_period_passed(fake_redis, cb.LLM_CHAT)
+
+    assert cb.is_open(cb.LLM_CHAT) is False  # HALF_OPEN 抢到探测令牌
+    cb.record_failure(cb.LLM_CHAT)           # 探测失败，此时计数只会从 1 开始
+    assert cb.is_open(cb.LLM_CHAT) is True   # 必须立刻回到 OPEN
+
+
 def test_record_failure_returns_probe_token(fake_redis, monkeypatch):
     """探测失败必须把令牌放回去，否则半开之后再也没有人能探测"""
     monkeypatch.setattr(settings, "circuit_failure_threshold", 2)

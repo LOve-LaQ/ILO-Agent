@@ -45,11 +45,13 @@ export interface paths {
          * Refresh News
          * @description 提交一次 GitHub 热门仓库抓取任务，**立即返回**（202）
          *
+         *     - **管理员专属**：一次调用 = 数十次 LLM 摘要，是成本最高的入口，只允许运维触发；
+         *       未登录 401，普通用户 403（边界在后端，前端隐藏按钮只是体验优化）
          *     - force=True 时忽略去重，对抓到的仓库全部重新摘要并覆盖写入（用于升级摘要规范/向量）
          *     - 抓取过程统一走 collection_service：批次、溯源记录、去重真相源都落在 PostgreSQL，
-         *       未登录也允许触发（demo 场景），此时批次不记操作人
+         *       批次记录的操作人即当前管理员
          *     - limit 限定 1..100：上游翻页上限 10 页 × per_page 100，但单次请求不该任意放大，
-         *       否则匿名调用方就能用一次请求把外部 API 与 LLM 成本推到上限
+         *       否则一次误操作就能把外部 API 与 LLM 成本推到上限
          *
          *     【为什么是异步】抓取 + 多批摘要整条链路要 1~3 分钟，同步执行会被浏览器与
          *     反向代理先超时切断 —— 用户看到网络错误并重试，而服务端还在继续抓取和调用
@@ -58,14 +60,40 @@ export interface paths {
          *     **边界**：任务跑在当前进程的事件循环里，多 worker 部署时需要换成外部队列
          *     （幂等锁已在 Redis 上，不会因此重复触发）。
          *
-         *     【并发触发】同一主体（登录用户 / 匿名 IP）同时只允许一个抓取任务，重复提交
-         *     返回 409 并在 detail 里带上正在跑的那个 task_id —— 前端据此接着看进度，而不是
-         *     傻等或报错。
+         *     【并发触发】同一主体重复提交不再返回 409：直接复用正在跑的那个任务
+         *     （202 + `reused=true`），前端拿同一个 task_id 看进度即可。这样管理员连点几下
+         *     既不会被拦，也不会并发开出两条采集批次。
          *
          *     【功能开关】`discover_refresh` 关闭时直接 503：这是成本最高的入口
          *     （一次调用 = 数十次 LLM 摘要），管理员需要一个能立刻止血的物理开关。
          */
         post: operations["refresh_news_api_v1_discover_refresh_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/discover/articles/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Article Sources
+         * @description 文章可筛选的来源列表（公司 / 平台 + 各自条数）
+         *
+         *     选项**由后端下发**，前端不维护公司名单：源清单写在 `LAB_FEEDS` 里，
+         *     加一个 feed 就自动出现在筛选条上，前端零改动。
+         *
+         *     计数来自知识库的真实聚合，不是「所有登记过的源」——某个源连续抓取失败时
+         *     不该还摆着一个点了必然空页的按钮。
+         */
+        get: operations["get_article_sources_api_v1_discover_articles_sources_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -81,13 +109,15 @@ export interface paths {
         };
         /**
          * Get Recommended Articles
-         * @description 获取推荐文章列表（从知识库随机抽取 type=article，实现「换一批」秒回）
+         * @description 获取推荐文章列表（登录且有画像时按兴趣排序，否则随机抽取 type=article）
          *
-         *     与 /news 一致的降级契约：知识库不可用/为空时回退到内置示例文章，
-         *     用 source 字段区分来源（knowledge_base | sample），不再抛 503。
+         *     与 /news 完全一致的个性化与降级契约：未登录、新用户、知识库不可用都回退
+         *     随机抽样，`source` 保持 knowledge_base；知识库为空再退到内置示例文章
+         *     （source=sample），不再抛 503。前端不需要感知差异。
          *
          *     ## 参数
-         *     - limit: 返回数量限制（默认 3）
+         *     - limit: 返回数量限制（1-100，默认 3）
+         *     - sources: 来源过滤，逗号分隔；未知来源返回 422 `ARTICLE_SOURCE_UNKNOWN`
          */
         get: operations["get_recommended_articles_api_v1_discover_articles_get"];
         put?: never;
@@ -111,13 +141,16 @@ export interface paths {
          * Refresh Articles
          * @description 提交一次多平台技术文章抓取任务，**立即返回**（202）
          *
+         *     - **管理员专属**：未登录 401、普通用户 403
+         *     - lab_per_feed：额外抓取 OpenAI / Anthropic / DeepMind / arXiv 等官方 feed；
+         *       设为 0 可关闭，省下这部分 LLM 摘要开销
+         *     - hf_papers：Hugging Face 每日论文（社区投票榜），0 可关闭
          *     - force=True 时忽略去重，对抓到的文章全部重新摘要并覆盖写入（用于升级摘要规范/向量）
          *     - 与 /refresh 共用 collection_service，一次调用 = 一条采集批次 + 每张卡片一条溯源记录
-         *     - 与 /refresh 共用同一 IP 节流桶：两者都是「触发外抓 + LLM 摘要」的成本放大面，
-         *       分开配额等于给同一件事开两条通道
          *     - 与 /refresh 共用 `discover_refresh` 开关：一条通道关掉、另一条还开着，
          *       等于开关形同虚设
-         *     - 与 /refresh 共用幂等锁：两条通道同时跑会重复占用同一批 LLM 配额
+         *     - 与 /refresh 共用幂等锁与「重复触发即复用」语义：两条通道同时跑会重复占用
+         *       同一批 LLM 配额
          */
         post: operations["refresh_articles_api_v1_discover_refresh_articles_post"];
         delete?: never;
@@ -225,52 +258,6 @@ export interface paths {
          *     只有 10 次/分钟，两个脚本就能把全站搜索打到降级。
          */
         get: operations["search_repositories_api_v1_discover_search_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/discover/trending": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Trending News
-         * @description 获取热门趋势（按热度排序）
-         *
-         *     来源：GitHub Trending, Hacker News
-         */
-        get: operations["get_trending_news_api_v1_discover_trending_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/discover/by-tag/{tag}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get News By Tag
-         * @description 根据标签过滤资讯
-         *
-         *     ## 示例
-         *     - GET /discover/by-tag/python
-         *     - GET /discover/by-tag/frontend
-         */
-        get: operations["get_news_by_tag_api_v1_discover_by_tag__tag__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -407,7 +394,7 @@ export interface paths {
         put?: never;
         /**
          * Register
-         * @description 注册并直接进入登录态（返回 access，种下 refresh Cookie 与会话行）
+         * @description 创建账号并发送验证邮件；**不自动登录**，确认邮箱后才能登录。
          */
         post: operations["register_api_v1_auth_register_post"];
         delete?: never;
@@ -595,8 +582,8 @@ export interface paths {
          *     【为什么这里要按登录同等级别加固】账号停用后拿不到任何会话，本端点只能靠
          *     密码自证身份 —— 也就是说它是一条**匿名可达的密码校验入口**。此前它没有任何
          *     闸门，攻击者可以拿它当「不触发登录锁定」的撞库旁路。现在补齐四件事：
-         *     1. IP 限流（路由级）+ 账号维度节流（与登录**共用同一个失败桶**，换 IP 打同一
-         *        账号一样会被拦，也不会因为换端点而多拿到一份尝试配额）；
+         *     1. IP 限流（路由级）+ 账号维度节流（与登录**共用同一个失败桶**，按 user.id
+         *        分桶 —— 换 IP、换端点、换 email/username 别名打同一账号都会被拦）；
          *     2. 人机校验（与注册/找回/重置同为强制）；
          *     3. 失败计数（与登录共用 `record_failure`），成功后清零；
          *     4. 响应不可区分 —— 见下方 INVALID_CREDENTIALS 处的注释。
@@ -687,10 +674,10 @@ export interface paths {
         put?: never;
         /**
          * Email Resend
-         * @description 重发确认邮件（需登录）。
+         * @description 重发验证邮件（未登录可达，按 IP + 邮箱地址双维度限流）。
          *
-         *     必须给用户一个自助重发的入口：这封信是**唯一**能发现「邮箱填错了」的手段，
-         *     一旦它丢了（进了垃圾箱、被误删），用户就再也无法确认 —— 那这封信等于白设计。
+         *     未验证账号无法登录，因此这个入口必须匿名可用 —— 否则「验证邮件丢了」就变成
+         *     账号永久锁死。响应不透露邮箱是否存在 / 是否已验证，防枚举。
          */
         post: operations["email_resend_api_v1_auth_email_resend_post"];
         delete?: never;
@@ -943,7 +930,7 @@ export interface paths {
         };
         /**
          * Get My Bookmarks
-         * @description 收藏列表：卡片快照顺带返回，前端不必再逐个查卡片
+         * @description 收藏列表：卡片快照与分类 / 备注 / 状态顺带返回，前端不必再逐个查
          */
         get: operations["get_my_bookmarks_api_v1_me_bookmarks_get"];
         put?: never;
@@ -973,6 +960,89 @@ export interface paths {
          * @description 取消收藏（没收藏过也返回成功，`changed=false`）
          */
         delete: operations["delete_bookmark_api_v1_me_bookmarks__item_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Patch Bookmark
+         * @description 修改一条收藏的分类 / 备注 / 待看已读状态（只改显式传入的字段）
+         */
+        patch: operations["patch_bookmark_api_v1_me_bookmarks__item_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/me/bookmark-folders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get My Bookmark Folders
+         * @description 收藏分类列表（含每类收藏数与未分类收藏数）
+         */
+        get: operations["get_my_bookmark_folders_api_v1_me_bookmark_folders_get"];
+        put?: never;
+        /**
+         * Create My Bookmark Folder
+         * @description 新建收藏分类
+         */
+        post: operations["create_my_bookmark_folder_api_v1_me_bookmark_folders_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/bookmark-folders/{folder_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete My Bookmark Folder
+         * @description 删除收藏分类；其下的收藏移回未分类（不会删除收藏本身）
+         */
+        delete: operations["delete_my_bookmark_folder_api_v1_me_bookmark_folders__folder_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Rename My Bookmark Folder
+         * @description 重命名收藏分类
+         */
+        patch: operations["rename_my_bookmark_folder_api_v1_me_bookmark_folders__folder_id__patch"];
+        trace?: never;
+    };
+    "/api/v1/me/interests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get My Interests
+         * @description 可选兴趣方向 + 已选方向 + onboarding 状态（引导页数据源）
+         *
+         *     选项与文案来自后端受控词表（summary_spec.ONBOARDING_TOPICS），前端不维护名单；
+         *     每个方向的卡片数取自知识库真实聚合，知识库不可用时降级为 0，不影响选择。
+         */
+        get: operations["get_my_interests_api_v1_me_interests_get"];
+        /**
+         * Update My Interests
+         * @description 保存兴趣方向（空数组 = 跳过引导）。
+         *
+         *     持久化到 users.interest_topics；onboarded_at 只在首次置位（之后重选不会重复计
+         *     引导）。画像无需手动清空：build_user_profile 的指纹里含主题组合，下一次请求
+         *     自动重算。
+         */
+        put: operations["update_my_interests_api_v1_me_interests_put"];
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -1160,6 +1230,35 @@ export interface paths {
         patch: operations["update_user_role_api_v1_admin_users__user_id__role_patch"];
         trace?: never;
     };
+    "/api/v1/admin/users/{user_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete User
+         * @description 删除某个账号：立即清除个人数据并匿名化 users 行（不走冷静期）。
+         *
+         *     三道拒绝：
+         *     - 删自己：会立刻让自己失去登录态，也避免最后一个管理员把自己锁在门外；
+         *     - 白名单账号：由 ADMIN_EMAILS 强制为管理员，删掉它会让配置指向一个不存在的账号；
+         *     - 不存在的 / 已删除账号：404，而不是假装成功。
+         *
+         *     与用户自助注销不同：后台操作无需等待冷静期，直接复用同一套 `anonymize_user`
+         *     （清空会话、收藏、学习会话、行为流水、重置令牌、同意记录、兴趣画像，
+         *     并把邮箱 / 用户名 / 密码替换为不可登录的占位值），users 行保留以维持外键完整。
+         */
+        delete: operations["delete_user_api_v1_admin_users__user_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/whoami": {
         parameters: {
             query?: never;
@@ -1211,21 +1310,112 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/": {
+    "/api/v1/admin/diagnostics/proxy": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Root */
-        get: operations["root__get"];
+        get?: never;
+        put?: never;
+        /**
+         * Check Proxy
+         * @description 立刻跑一次出网代理自检，并记一条历史。
+         *
+         *     【为什么是 POST 而不是 GET】它有副作用（写历史文件、落一条 WARNING 日志），
+         *     而且耗时可达数秒、结果随时间变化。用 GET 会让浏览器/代理/CDN 有机会缓存或
+         *     预取它 —— 一个「看起来只是查询」的接口被缓存，是运维面板最经典的故障来源。
+         *
+         *     【为什么用同步 def】探测是阻塞 IO：httpx 同步请求 + 可能 fork 一个 netstat
+         *     子进程。声明成 `async def` 会把这几秒的等待压在事件循环上，整个服务（包括
+         *     正在进行的采集）一起卡住。同步 def 会被 FastAPI 丢进线程池，互不影响。
+         *
+         *     【为什么这里不返回原始配置里的账号密码】服务层已经脱敏（`_mask`），
+         *     这个响应会出现在页面上、也会进浏览器历史/日志里，不能带凭证。
+         */
+        post: operations["check_proxy_api_v1_admin_diagnostics_proxy_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/diagnostics/proxy/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Proxy History
+         * @description 最近几次自检记录。
+         *
+         *     【为什么要单独开这个读接口】`logs/proxy-diagnostics.jsonl` 是关键证据：
+         *     「今天早上采集为什么没抓到 README」可以和自检记录对时间轴。让管理员去容器里
+         *     `docker exec cat` 一个文件，等于把这个能力藏起来了。
+         *
+         *     【为什么单行解析失败要跳过而不是整体报错】文件是可写可编辑的，一行脏数据
+         *     不该让整个面板变成红色错误页 —— 那会让人误以为「自检系统本身坏了」。
+         */
+        get: operations["get_proxy_history_api_v1_admin_diagnostics_proxy_history_get"];
         put?: never;
         post?: never;
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Cards
+         * @description 后台卡片列表（含已下架），按「置顶 -> 时间」倒序。
+         *
+         *     列表包含已下架卡片：否则管理员下架一张后就在界面里再也找不到它，恢复上架
+         *     无从谈起。真正的隐藏边界在对外读接口（tech_knowledge 的 `hidden` 过滤）。
+         */
+        get: operations["list_cards_api_v1_admin_cards_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/cards/{item_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update Card
+         * @description 修改卡片的运营状态：下架 / 恢复、置顶 / 取消、手动改写摘要或标题。
+         *
+         *     同时写两处：Qdrant 的 payload（对外读路径直接读它）与 collection_records 的
+         *     `card_payload` 快照（溯源与收藏快照的真相源）。只写前者会让「采集当时快照」
+         *     与展示内容悄悄分叉。
+         *
+         *     下架是软隐藏而非删除：卡片仍可按 id 打开（例如从收藏进入），只是不再出现在
+         *     发现页 / 搜索 / 推荐 / 相似推荐 / 来源计数里。
+         */
+        patch: operations["update_card_api_v1_admin_cards__item_id__patch"];
         trace?: never;
     };
     "/health": {
@@ -1369,6 +1559,87 @@ export interface components {
             total: number;
         };
         /**
+         * AdminCardItem
+         * @description 后台卡片列表里的一行（含下架 / 置顶状态）
+         */
+        AdminCardItem: {
+            /** Item Id */
+            item_id: string;
+            /** Title */
+            title: string;
+            /** Summary */
+            summary?: string | null;
+            /** One Liner */
+            one_liner?: string | null;
+            /**
+             * Type
+             * @default repo
+             */
+            type: string;
+            /** Source */
+            source?: string | null;
+            /** Source Platform */
+            source_platform?: string | null;
+            /** Category */
+            category?: string | null;
+            /**
+             * Hidden
+             * @description 已下架：从发现页 / 搜索 / 推荐中隐藏
+             * @default false
+             */
+            hidden: boolean;
+            /**
+             * Pinned
+             * @description 已置顶：在发现页卡片流中排在最前
+             * @default false
+             */
+            pinned: boolean;
+            /** Published At */
+            published_at?: string | null;
+            /** Collected At */
+            collected_at?: string | null;
+            /** Pinned At */
+            pinned_at?: string | null;
+        };
+        /**
+         * AdminCardListResponse
+         * @description GET /admin/cards 响应
+         */
+        AdminCardListResponse: {
+            /** Items */
+            items: components["schemas"]["AdminCardItem"][];
+            /** Count */
+            count: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * AdminCardUpdateRequest
+         * @description PATCH /admin/cards/{item_id} 请求体（只修改显式传入的字段）
+         */
+        AdminCardUpdateRequest: {
+            /**
+             * Hidden
+             * @description true 下架 / false 恢复上架
+             */
+            hidden?: boolean | null;
+            /**
+             * Pinned
+             * @description true 置顶 / false 取消置顶
+             */
+            pinned?: boolean | null;
+            /**
+             * Summary
+             * @description 手动改写摘要
+             */
+            summary?: string | null;
+            /**
+             * Title
+             * @description 手动改写标题
+             */
+            title?: string | null;
+        };
+        /**
          * AdminUserItem
          * @description 后台用户列表里的一行（不暴露 password_hash 等敏感列）
          */
@@ -1460,6 +1731,72 @@ export interface components {
             count: number;
         };
         /**
+         * BookmarkFolderCreateRequest
+         * @description POST /me/bookmark-folders 请求体
+         */
+        BookmarkFolderCreateRequest: {
+            /**
+             * Name
+             * @description 分类名（1~30 字符，同一用户不可重名）
+             */
+            name: string;
+        };
+        /**
+         * BookmarkFolderItem
+         * @description 一个自定义收藏分类（含该分类下的收藏数量）
+         */
+        BookmarkFolderItem: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /**
+             * Count
+             * @description 该分类下的收藏数量
+             * @default 0
+             */
+            count: number;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+        };
+        /**
+         * BookmarkFolderListResponse
+         * @description GET /me/bookmark-folders 响应
+         */
+        BookmarkFolderListResponse: {
+            /** Items */
+            items: components["schemas"]["BookmarkFolderItem"][];
+            /**
+             * Count
+             * @description 分类数量
+             */
+            count: number;
+            /**
+             * Total Bookmarks
+             * @description 全部收藏数量
+             */
+            total_bookmarks: number;
+            /**
+             * Uncategorized Count
+             * @description 未分类收藏数量
+             */
+            uncategorized_count: number;
+        };
+        /**
+         * BookmarkFolderUpdateRequest
+         * @description PATCH /me/bookmark-folders/{folder_id} 请求体
+         */
+        BookmarkFolderUpdateRequest: {
+            /**
+             * Name
+             * @description 新分类名
+             */
+            name: string;
+        };
+        /**
          * BookmarkItem
          * @description 一条收藏
          */
@@ -1471,6 +1808,27 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /**
+             * Folder Id
+             * @description 所属分类 id；null 表示未分类
+             */
+            folder_id?: string | null;
+            /**
+             * Folder Name
+             * @description 所属分类名（未分类时为 null）
+             */
+            folder_name?: string | null;
+            /**
+             * Note
+             * @description 收藏备注
+             */
+            note?: string | null;
+            /**
+             * Status
+             * @description 阅读状态：unread 待看 | read 已读
+             * @default unread
+             */
+            status: string;
             /** @description 卡片快照；知识库/缓存都取不到时为 null（收藏不因卡片失效而消失） */
             card?: components["schemas"]["TechCard"] | null;
         };
@@ -1510,6 +1868,46 @@ export interface components {
              * @description 本次调用是否真的改变了状态（幂等重复点击时为 false）
              */
             changed: boolean;
+        };
+        /**
+         * BookmarkUpdateRequest
+         * @description PATCH /me/bookmarks/{item_id} 请求体
+         *
+         *     字段为「可选提供」：只有显式传入的字段会被修改；`folder_id: null` 表示移回未分类，
+         *     `note: null` 或空字符串表示清空备注。
+         */
+        BookmarkUpdateRequest: {
+            /**
+             * Folder Id
+             * @description 目标分类 id；显式传 null 表示移回未分类
+             */
+            folder_id?: string | null;
+            /**
+             * Note
+             * @description 备注（最多 500 字）；显式传 null 清空
+             */
+            note?: string | null;
+            /**
+             * Status
+             * @description 阅读状态：unread 待看 | read 已读
+             */
+            status?: ("unread" | "read") | null;
+        };
+        /**
+         * BookmarkUpdateResponse
+         * @description PATCH /me/bookmarks/{item_id} 响应
+         */
+        BookmarkUpdateResponse: {
+            /** Item Id */
+            item_id: string;
+            /** Folder Id */
+            folder_id?: string | null;
+            /** Folder Name */
+            folder_name?: string | null;
+            /** Note */
+            note?: string | null;
+            /** Status */
+            status: string;
         };
         /**
          * CaptchaConfigResponse
@@ -1559,6 +1957,11 @@ export interface components {
              * @description github-api | raw-cdn
              */
             source?: string | null;
+            /**
+             * Lang
+             * @description 快照语言：zh=中文 README（中文优先），en=英文 README
+             */
+            lang?: ("zh" | "en") | null;
             /**
              * Truncated
              * @description 是否因超出字符上限而截断
@@ -1970,6 +2373,17 @@ export interface components {
             token: string;
         };
         /**
+         * EmailResendRequest
+         * @description POST /auth/email/resend：按邮箱重发确认邮件（未登录可达）
+         */
+        EmailResendRequest: {
+            /**
+             * Email
+             * Format: email
+             */
+            email: string;
+        };
+        /**
          * ErrorResponse
          * @description 统一错误响应契约
          */
@@ -2080,6 +2494,74 @@ export interface components {
             checks?: {
                 [key: string]: string;
             } | null;
+        };
+        /**
+         * InterestOption
+         * @description onboarding 可选的兴趣方向（= 受控分类去掉 other）
+         */
+        InterestOption: {
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /**
+             * Count
+             * @description 知识库中该方向的卡片数量
+             * @default 0
+             */
+            count: number;
+        };
+        /**
+         * InterestOptionsResponse
+         * @description GET /me/interests 响应
+         */
+        InterestOptionsResponse: {
+            /** Options */
+            options: components["schemas"]["InterestOption"][];
+            /**
+             * Selected
+             * @description 当前已选方向
+             */
+            selected?: string[];
+            /**
+             * Onboarded
+             * @description 是否已完成（或跳过）引导
+             * @default false
+             */
+            onboarded: boolean;
+            /**
+             * Max Topics
+             * @description 最多可选方向数
+             */
+            max_topics: number;
+        };
+        /**
+         * InterestUpdateRequest
+         * @description PUT /me/interests 请求体：空数组表示「跳过引导」，不强制选择
+         */
+        InterestUpdateRequest: {
+            /**
+             * Topics
+             * @description 所选方向 key 列表
+             */
+            topics?: string[];
+        };
+        /**
+         * InterestUpdateResponse
+         * @description PUT /me/interests 响应
+         */
+        InterestUpdateResponse: {
+            /** Topics */
+            topics: string[];
+            /** Onboarded */
+            onboarded: boolean;
+            /** Message */
+            message: string;
         };
         /**
          * LearningHealthResponse
@@ -2427,6 +2909,13 @@ export interface components {
              * @default 0
              */
             failed_count: number;
+            /**
+             * Stats
+             * @description 本次采集的细分统计（如 README 富化 target/filled）
+             */
+            stats?: {
+                [key: string]: unknown;
+            } | null;
             /** Error */
             error?: string | null;
             /** Started At */
@@ -2480,6 +2969,182 @@ export interface components {
             snapshot?: components["schemas"]["TechCard"] | null;
             /** @description 当前知识库/缓存里的卡片（可能已被覆盖） */
             card?: components["schemas"]["TechCard"] | null;
+        };
+        /**
+         * ProxyCandidate
+         * @description 一个被探测过的端口
+         */
+        ProxyCandidate: {
+            /** Port */
+            port: number;
+            /**
+             * Ok
+             * @description 容器视角是否可用（已过复验）—— 线上链路以它为准
+             */
+            ok: boolean;
+            /**
+             * Local Ok
+             * @description 本机视角是否可用；容器内探测时无此概念，为 null
+             */
+            local_ok?: boolean | null;
+            /**
+             * Elapsed Ms
+             * @description 单次探测耗时（毫秒）
+             */
+            elapsed_ms: number;
+            /**
+             * Detail
+             * @description 成功时是响应大小，失败时是错误类型
+             * @default
+             */
+            detail: string;
+            /**
+             * Current
+             * @description 是否是 .env 当前配置的那个端口
+             * @default false
+             */
+            current: boolean;
+        };
+        /**
+         * ProxyDiagnosticResponse
+         * @description POST /admin/diagnostics/proxy 响应
+         *
+         *     判定口径（status）：
+         *     - ok             当前配置在容器视角可用
+         *     - misconfigured  当前配置不可用，但扫到了容器可用的替代端口
+         *     - loopback_only  代理只监听回环：本机能连、容器连不上（需开 Allow LAN）
+         *     - unreachable    两个视角都取不到 README
+         *     - unconfigured   压根没配置代理
+         */
+        ProxyDiagnosticResponse: {
+            /**
+             * Checked At
+             * Format: date-time
+             */
+            checked_at: string;
+            /**
+             * Environment
+             * @description container | host：探测发生在哪一侧
+             */
+            environment: string;
+            /**
+             * Probe Host
+             * @description 容器视角的探测地址（宿主机局域网地址）
+             */
+            probe_host: string;
+            /**
+             * Local Host
+             * @description 本机视角的探测地址；容器内为 null
+             */
+            local_host?: string | null;
+            /**
+             * Configured
+             * @description 当前生效的代理地址（已脱敏）
+             */
+            configured?: string | null;
+            /**
+             * Configured Source
+             * @description 配置来自哪个环境变量或哪个文件
+             * @default
+             */
+            configured_source: string;
+            /** Configured Port */
+            configured_port?: number | null;
+            /** Status */
+            status: string;
+            /**
+             * Status Label
+             * @description 状态的中文说明，可直接展示
+             */
+            status_label: string;
+            /**
+             * Elapsed Ms
+             * @description 整次自检耗时（毫秒）
+             */
+            elapsed_ms: number;
+            /**
+             * Candidates
+             * @description 可用的排在前面
+             */
+            candidates?: components["schemas"]["ProxyCandidate"][];
+            /**
+             * Skipped Loopback
+             * @description 监听中只绑回环的端口数（容器访问不到，仅作说明）
+             * @default 0
+             */
+            skipped_loopback: number;
+            /**
+             * Suggested Port
+             * @description 建议改用的端口，无可用端口时为 null
+             */
+            suggested_port?: number | null;
+            /**
+             * Suggested Url
+             * @description 建议写回 .env 的完整地址
+             */
+            suggested_url?: string | null;
+            /**
+             * Advice
+             * @description 下一步动作，逐条可直接执行
+             */
+            advice?: string[];
+        };
+        /**
+         * ProxyHistoryItem
+         * @description 一次历史自检记录（logs/proxy-diagnostics.jsonl 的一行）
+         */
+        ProxyHistoryItem: {
+            /**
+             * Checked At
+             * Format: date-time
+             */
+            checked_at: string;
+            /**
+             * Environment
+             * @default
+             */
+            environment: string;
+            /**
+             * Status
+             * @default
+             */
+            status: string;
+            /**
+             * Status Label
+             * @default
+             */
+            status_label: string;
+            /** Configured Port */
+            configured_port?: number | null;
+            /** Suggested Port */
+            suggested_port?: number | null;
+            /**
+             * Elapsed Ms
+             * @default 0
+             */
+            elapsed_ms: number;
+            /**
+             * Triggered By
+             * @description 触发者的用户 id
+             * @default
+             */
+            triggered_by: string;
+        };
+        /**
+         * ProxyHistoryListResponse
+         * @description GET /admin/diagnostics/proxy/history 响应（最新在前）
+         */
+        ProxyHistoryListResponse: {
+            /** Items */
+            items: components["schemas"]["ProxyHistoryItem"][];
+            /** Count */
+            count: number;
+            /**
+             * File
+             * @description 历史文件路径，便于管理员直接去翻原始记录
+             * @default
+             */
+            file: string;
         };
         /**
          * PurposeCostItem
@@ -2799,6 +3464,24 @@ export interface components {
             accept_terms: boolean;
         };
         /**
+         * RegisterResponse
+         * @description POST /auth/register 响应：账号已创建但尚未验证，须先确认邮箱再登录
+         */
+        RegisterResponse: {
+            /**
+             * Status
+             * @default ok
+             */
+            status: string;
+            /** Message */
+            message: string;
+            /**
+             * Email
+             * @description 验证邮件发往的邮箱
+             */
+            email: string;
+        };
+        /**
          * ResponseProcessRequest
          * @description POST /learning/response 请求体
          */
@@ -2925,37 +3608,6 @@ export interface components {
              * @description 口径说明或降级说明，前端原样展示
              */
             note?: string | null;
-        };
-        /**
-         * ServiceInfoResponse
-         * @description GET / 服务自述
-         */
-        ServiceInfoResponse: {
-            /**
-             * Service
-             * @description 服务名
-             */
-            service: string;
-            /**
-             * Version
-             * @description 版本号
-             */
-            version: string;
-            /**
-             * Status
-             * @description 运行状态
-             */
-            status: string;
-            /**
-             * Docs
-             * @description Swagger 文档路径
-             */
-            docs: string;
-            /**
-             * Health
-             * @description 健康检查路径
-             */
-            health: string;
         };
         /**
          * SessionContext
@@ -3222,15 +3874,35 @@ export interface components {
             message: string;
         };
         /**
-         * TaggedNewsResponse
-         * @description GET /discover/by-tag/{tag} 响应
+         * SourceListResponse
+         * @description 来源列表响应（文章筛选条的选项）
          */
-        TaggedNewsResponse: {
-            /** Tag */
-            tag: string;
+        SourceListResponse: {
             /** Items */
-            items: components["schemas"]["TechCard"][];
+            items: components["schemas"]["SourceOption"][];
             /** Count */
+            count: number;
+        };
+        /**
+         * SourceOption
+         * @description 一个可筛选的内容来源（公司博客 / 社区平台）
+         */
+        SourceOption: {
+            /**
+             * Key
+             * @description source_platform 取值，作为 /articles?sources= 的参数
+             */
+            key: string;
+            /**
+             * Name
+             * @description 展示名，如 OpenAI / Google DeepMind
+             */
+            name: string;
+            /**
+             * Count
+             * @description 当前知识库中该来源的文章条数
+             * @default 0
+             */
             count: number;
         };
         /**
@@ -3333,6 +4005,13 @@ export interface components {
              * @default 0
              */
             failed_count: number;
+            /**
+             * Stats
+             * @description 本次采集的细分统计，当前只有 README 富化：{readme_target, readme_filled}。为 null 表示本次没做富化
+             */
+            stats?: {
+                [key: string]: unknown;
+            } | null;
             /** Message */
             message?: string | null;
             /** Error */
@@ -3455,16 +4134,6 @@ export interface components {
             user: components["schemas"]["UserPublic"];
         };
         /**
-         * TrendingResponse
-         * @description GET /discover/trending 响应
-         */
-        TrendingResponse: {
-            /** Items */
-            items: components["schemas"]["TechCard"][];
-            /** Updated At */
-            updated_at: string;
-        };
-        /**
          * UserPublic
          * @description 对外暴露的用户信息（绝不含 password_hash）
          */
@@ -3489,6 +4158,16 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /**
+             * Onboarded
+             * @default false
+             */
+            onboarded: boolean;
+            /**
+             * Interest Topics
+             * @description 用户在 onboarding 中选择的技术方向（分类 key）
+             */
+            interest_topics?: string[];
         };
     };
     responses: never;
@@ -3502,7 +4181,9 @@ export interface operations {
     get_recommended_news_api_v1_discover_news_get: {
         parameters: {
             query?: {
+                /** @description 返回条数（1-100，默认 3） */
                 limit?: number;
+                /** @description 分页偏移（仅内置示例分支使用） */
                 offset?: number;
             };
             header?: never;
@@ -3707,10 +4388,113 @@ export interface operations {
             };
         };
     };
+    get_article_sources_api_v1_discover_articles_sources_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceListResponse"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     get_recommended_articles_api_v1_discover_articles_get: {
         parameters: {
             query?: {
                 limit?: number;
+                /** @description 来源过滤，逗号分隔的 source_platform（如 lab_openai,lab_xai）；不传为全部 */
+                sources?: string | null;
             };
             header?: never;
             path?: never;
@@ -3815,6 +4599,10 @@ export interface operations {
             query?: {
                 per_platform?: number;
                 time_range?: string;
+                /** @description 每个AI实验室源取几条，0=关闭 */
+                lab_per_feed?: number;
+                /** @description Hugging Face 每日论文取几条，0=关闭 */
+                hf_papers?: number;
                 force?: boolean;
             };
             header?: never;
@@ -4151,212 +4939,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SearchResponse"];
-                };
-            };
-            /** @description 业务错误（{code, message, detail}） */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 未登录 / 凭证无效或已过期 */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 已登录但无权访问 */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 资源不存在 */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 状态冲突 */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 参数校验失败 */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 服务内部错误 */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 上游依赖失败 */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    get_trending_news_api_v1_discover_trending_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["TrendingResponse"];
-                };
-            };
-            /** @description 业务错误（{code, message, detail}） */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 未登录 / 凭证无效或已过期 */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 已登录但无权访问 */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 资源不存在 */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 状态冲突 */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 参数校验失败 */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 服务内部错误 */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description 上游依赖失败 */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    get_news_by_tag_api_v1_discover_by_tag__tag__get: {
-        parameters: {
-            query?: {
-                limit?: number;
-            };
-            header?: never;
-            path: {
-                tag: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["TaggedNewsResponse"];
                 };
             };
             /** @description 业务错误（{code, message, detail}） */
@@ -4876,7 +5458,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["TokenResponse"];
+                    "application/json": components["schemas"]["RegisterResponse"];
                 };
             };
             /** @description 业务错误（{code, message, detail}） */
@@ -6316,7 +6898,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EmailResendRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -7348,6 +7934,10 @@ export interface operations {
             query?: {
                 limit?: number;
                 offset?: number;
+                /** @description 按分类过滤：分类 id；传 uncategorized 表示未分类；留空为全部 */
+                folder_id?: string | null;
+                /** @description 按阅读状态过滤：unread | read */
+                status?: string | null;
             };
             header?: never;
             path?: never;
@@ -7568,6 +8158,735 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BookmarkMutationResponse"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    patch_bookmark_api_v1_me_bookmarks__item_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BookmarkUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BookmarkUpdateResponse"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_my_bookmark_folders_api_v1_me_bookmark_folders_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BookmarkFolderListResponse"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    create_my_bookmark_folder_api_v1_me_bookmark_folders_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BookmarkFolderCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BookmarkFolderItem"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_my_bookmark_folder_api_v1_me_bookmark_folders__folder_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                folder_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimpleMessageResponse"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    rename_my_bookmark_folder_api_v1_me_bookmark_folders__folder_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                folder_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BookmarkFolderUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BookmarkFolderItem"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_my_interests_api_v1_me_interests_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InterestOptionsResponse"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_my_interests_api_v1_me_interests_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InterestUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InterestUpdateResponse"];
                 };
             };
             /** @description 业务错误（{code, message, detail}） */
@@ -8497,6 +9816,109 @@ export interface operations {
             };
         };
     };
+    delete_user_api_v1_admin_users__user_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimpleMessageResponse"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     whoami_api_v1_admin_whoami_get: {
         parameters: {
             query?: never;
@@ -8702,7 +10124,7 @@ export interface operations {
             };
         };
     };
-    root__get: {
+    check_proxy_api_v1_admin_diagnostics_proxy_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -8717,7 +10139,405 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ServiceInfoResponse"];
+                    "application/json": components["schemas"]["ProxyDiagnosticResponse"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_proxy_history_api_v1_admin_diagnostics_proxy_history_get: {
+        parameters: {
+            query?: {
+                /** @description 返回条数上限（最新在前） */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProxyHistoryListResponse"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_cards_api_v1_admin_cards_get: {
+        parameters: {
+            query?: {
+                /** @description 按标题 / 摘要 / id 模糊搜索 */
+                search?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminCardListResponse"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_card_api_v1_admin_cards__item_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminCardUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminCardItem"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

@@ -17,8 +17,15 @@ node --version
 docker --version  # 可选
 ```
 
-> **只想马上看效果？** 若已装 Docker，可直接 `cp backend/.env.example backend/.env && docker compose up -d --build`，
+> **只想马上看效果？** 若已装 Docker：
+> ```bash
+> cp backend/.env.example backend/.env          # 应用配置（JWT_SECRET / LLM Key）
+> printf 'POSTGRES_PASSWORD=<强口令>\n' > .env # compose 插值必读项目根 .env
+> # 并把这个口令填进 backend/.env 的 POSTGRES_PASSWORD，两处保持一致
+> docker compose up -d --build
+> ```
 > 打开 `http://localhost:8000` 即是完整站点（前端 + API 同源，含 PostgreSQL 自动迁移）。
+> 只填 `backend/.env` 会报 `POSTGRES_PASSWORD is missing` —— compose 的 `${VAR}` 插值不读 `env_file`。
 > 下面的步骤是**本地开发**（vite:5173 + uvicorn:8000 双端口）的详细流程，适合要改代码的情况。
 
 ---

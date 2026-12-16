@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { useCallback, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 
 import { useToastStore } from '../../../components/ui/toastStore';
@@ -31,8 +31,16 @@ function isCaptchaError(code: string | undefined): boolean {
  *
  * 【为什么把设备管理放这里】改密会撤销「除当前设备外」的全部会话（后端行为），
  * 用户需要一个地方看到「现在有哪些设备在登录」，否则改密后「其他设备被下线」是不可见的。
+ *
+ * 【adminSlot 为什么是插槽而不是 import】环境自检属于 admin feature。features
+ * 之间零交叉依赖，这里只负责在页面里留一个位置；是否注入、注入什么由组合层
+ * （routes.tsx）按当前用户角色决定 —— 页面本身不知道也不会去判断「谁是管理员」。
  */
-export function AccountSecurityPage() {
+interface AccountSecurityPageProps {
+  adminSlot?: ReactNode;
+}
+
+export function AccountSecurityPage({ adminSlot }: AccountSecurityPageProps) {
   const user = useAuthStore((state) => state.user);
   const showToast = useToastStore((state) => state.show);
   const queryClient = useQueryClient();
@@ -142,13 +150,15 @@ export function AccountSecurityPage() {
   }
 
   // ===== 邮箱验证 =====
+  // 未验证账号已无法登录，理论上这里只会在历史会话里出现「未验证」状态；
+  // 保留重发入口作为兜底（接口按邮箱限流，匿名/登录态都可调用）。
   const [resending, setResending] = useState(false);
 
   async function handleResendVerification() {
-    if (resending) return;
+    if (resending || !user) return;
     setResending(true);
     try {
-      const data = await resendVerificationEmail();
+      const data = await resendVerificationEmail(user.email);
       showToast(data.message);
     } catch (cause) {
       showToast(cause instanceof ApiError ? cause.message : '发送失败，请稍后重试');
@@ -310,15 +320,14 @@ export function AccountSecurityPage() {
         </form>
 
         {/* ============ 邮箱验证 ============ */}
-        {/* 注册不阻塞邮箱校验（只用人机校验），因此「收不到确认邮件」是用户发现
-            自己把邮箱填错的唯一信号。这里就是那个信号的回执处。 */}
+        {/* 注册后必须先确认邮箱才能登录，正常登录进来的账号这里都应是「已验证」 */}
         <h2 className={styles.title} style={{ marginTop: 26 }}>
           邮箱验证
         </h2>
         <p className={styles.sub}>
           {user?.email_verified
             ? '这个邮箱已确认可以正常收信。'
-            : '这个邮箱还没有确认。若它不是你的常用邮箱，将来忘记密码时会收不到重置邮件。'}
+            : '这个邮箱尚未验证（旧会话形态），验证后才能在其它设备登录。'}
         </p>
         {user && !user.email_verified && (
           <div className={styles.inlineActions}>
@@ -331,6 +340,20 @@ export function AccountSecurityPage() {
               {resending ? '发送中…' : '重新发送确认邮件'}
             </button>
           </div>
+        )}
+
+        {/* ============ 环境自检（管理员，由组合层注入） ============ */}
+        {adminSlot && (
+          <>
+            <h2 className={styles.title} style={{ marginTop: 26 }}>
+              环境自检
+            </h2>
+            <p className={styles.sub}>
+              线上采集依赖「容器 → 宿主机代理 → GitHub」。代理端口失效时采集仍显示成功，
+              只是抓不到正文 —— 这里可以直接验证这条链路还通不通。
+            </p>
+            {adminSlot}
+          </>
         )}
 
         {/* ============ 数据与账号 ============ */}

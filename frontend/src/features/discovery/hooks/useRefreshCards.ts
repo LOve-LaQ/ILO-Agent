@@ -6,6 +6,7 @@ import { useToastStore } from '../../../components/ui/toastStore';
 import type { CardTab, TaskProgressResponse } from '../../../shared/types/card';
 import { fetchTaskProgress, refreshCards } from '../api';
 import { useDiscoveryStore } from '../store';
+import { articleSourcesKey } from './useArticleSources';
 import { cardsQueryKey } from './useCards';
 
 /** 进度遮罩最短展示时长，与原 index.html 的 900ms 下限一致（避免一闪而过） */
@@ -117,6 +118,10 @@ export function useRefreshCards(tab: CardTab): RefreshCardsController {
     }
 
     await queryClient.invalidateQueries({ queryKey: cardsQueryKey(tab) });
+    // 来源筛选条的条数是抓取时的快照（staleTime 5min）：文章抓取新增了条目后
+    // 必须主动失效，否则胶囊上的数字会陈旧到缓存过期。仓库抓取也会安全地把它
+    // 标记为 stale（当前不在文章页时不会有订阅者，不产生额外请求）。
+    await queryClient.invalidateQueries({ queryKey: articleSourcesKey });
 
     const rest = MIN_OVERLAY_MS - (Date.now() - startedAt);
     if (rest > 0) {
@@ -153,18 +158,50 @@ async function pollUntilDone(
   }
 }
 
+/**
+ * README 富化的结果 → 提示片段。
+ *
+ * 返回 null 表示「本次没做富化」，此时一个字都不多说。
+ *
+ * 【为什么要在成功提示里说这个】富化失败被设计成不影响采集，所以批次状态恒为
+ * succeeded。于是「50 张卡片全抓到 README」和「一张都没抓到」在用户眼里都只是
+ * 「✅ 新增 50 条」—— 直到某天点开卡片，发现正文只有一句简介。这类降级必须在
+ * 结束提示里自己说出来，否则它只会留在服务端日志里，而没有人会去看日志。
+ */
+function readmeNote(
+  stats: TaskProgressResponse['stats'],
+): { text: string; degraded: boolean } | null {
+  const target = Number(stats?.readme_target ?? 0);
+  const filled = Number(stats?.readme_filled ?? 0);
+  if (!Number.isFinite(target) || target <= 0) {
+    return null;
+  }
+  if (filled >= target) {
+    return { text: `，README 原文 ${filled}/${target}`, degraded: false };
+  }
+  return {
+    text: `；README 原文只抓到 ${filled}/${target}，请检查出网代理是否变更（ILO_HTTP_PROXY）`,
+    degraded: true,
+  };
+}
+
 /** 四态如实区分：partial / failed 都不能显示成绿色成功提示 */
 function reportResult(
   result: TaskProgressResponse,
   showToast: (message: string, duration?: number) => void,
 ): void {
+  const note = readmeNote(result.stats);
   switch (result.status) {
     case 'succeeded':
-      showToast(`✅ 新增 ${result.new_count} 条，跳过 ${result.skipped_count} 条重复`);
+      // 富化缺失时降级成黄色警告并延长展示：此时「成功」是真的，但结果不完整
+      showToast(
+        `${note?.degraded ? '⚠️' : '✅'} 新增 ${result.new_count} 条，跳过 ${result.skipped_count} 条重复${note?.text ?? ''}`,
+        note?.degraded ? FAILURE_TOAST_MS : undefined,
+      );
       break;
     case 'partial':
       showToast(
-        `⚠️ 新增 ${result.new_count} 条，另有 ${result.failed_count} 条未能入库`,
+        `⚠️ 新增 ${result.new_count} 条，另有 ${result.failed_count} 条未能入库${note?.text ?? ''}`,
         FAILURE_TOAST_MS,
       );
       break;

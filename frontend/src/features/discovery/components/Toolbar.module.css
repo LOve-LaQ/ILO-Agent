@@ -3,6 +3,8 @@
   align-items: center;
   gap: 12px;
   padding: 20px 0 10px;
+  /* 来源筛选独占一整行，靠 flex-basis:100% 换行而不是塞进标题行 */
+  flex-wrap: wrap;
 }
 
 .toolbar h1 {
@@ -51,6 +53,10 @@
   border-color: var(--brand);
   color: #fff;
 }
+
+/* ============ 来源筛选 ============ */
+/* 实际样式在 SourceChips.module.css —— 它自带滚动容器与翻页箭头，
+   这里是占位说明，避免以后有人在 Toolbar 里再写一份胶囊样式 */
 
 /* ============ 窄屏 ============ */
 /* 断点必须与 NavBar 的 720 保持一致：顶栏在那一档隐藏了「换一批 / 抓取最新」，

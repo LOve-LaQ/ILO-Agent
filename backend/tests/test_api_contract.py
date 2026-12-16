@@ -144,14 +144,6 @@ def test_articles_keep_contract_and_degrade_gracefully(client):
     assert all(card["category"] in CATEGORY_CODES for card in body["items"])
 
 
-def test_by_tag_returns_tagged_response(client):
-    response = client.get("/api/v1/discover/by-tag/python")
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["tag"] == "python"
-    assert set(body) == {"tag", "items", "count"}
-
-
 # ---------------------------------------------------------------- 错误契约
 
 
@@ -349,6 +341,24 @@ def test_root_and_health_contracts(client):
     # 健康检查必须真实探测依赖（而非硬编码 healthy）：checks 要如实列出每个依赖状态
     assert set(body["checks"]) == {"redis", "postgres", "qdrant"}
     assert body["status"] in {"healthy", "degraded"}
+
+
+def test_health_detects_redis_that_died_after_cache(monkeypatch):
+    """Redis 在首次连接成功后挂掉：get_redis() 仍返回缓存 client，但 ping 失败。
+
+    /health 必须如实报 unavailable —— 旧实现用 `get_redis() is not None` 判断，
+    运行中故障会一路报 ok，监控看不见限流与会话撤销已静默降级。
+    """
+    from src.api import main as main_mod
+    from src.core import redis_client
+
+    class _DeadClient:
+        def ping(self):
+            raise ConnectionError("redis went away")
+
+    monkeypatch.setattr(redis_client, "get_redis", lambda: _DeadClient())
+    checks = main_mod._probe_dependencies()
+    assert checks["redis"] == "unavailable"
 
 
 # ---------------------------------------------------------------- 权限边界

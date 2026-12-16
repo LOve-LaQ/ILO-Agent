@@ -3,7 +3,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 
 import { useToastStore } from '../../../components/ui/toastStore';
 import { ApiError } from '../../../shared/api/client';
-import { login } from '../api';
+import { login, resendVerificationEmail } from '../api';
 import { completeSignIn, safeRedirect } from '../session';
 import { CaptchaChallenge, type CaptchaResult } from './CaptchaChallenge';
 import { useCaptchaConfig } from '../hooks/useCaptchaConfig';
@@ -23,6 +23,11 @@ export function LoginPage() {
   const [attempts, setAttempts] = useState(0);
   /** 账号处于注销冷静期（403 ACCOUNT_PENDING_DELETION）时的专门提示 */
   const [pendingDeletion, setPendingDeletion] = useState(false);
+  /** 账号邮箱未验证（403 EMAIL_NOT_VERIFIED）：展示验证提示与重发邮件入口 */
+  const [unverified, setUnverified] = useState(false);
+  const [unverifiedEmail, setUnverifiedEmail] = useState('');
+  const [resending, setResending] = useState(false);
+  const [resendNotice, setResendNotice] = useState('');
 
   const captcha = useCaptchaConfig();
   const captchaEnabled = captcha.data?.enabled === true;
@@ -58,6 +63,9 @@ export function LoginPage() {
     setSubmitting(true);
     setError('');
     setPendingDeletion(false);
+    setUnverified(false);
+    setUnverifiedEmail('');
+    setResendNotice('');
     try {
       const data = await login({
         identifier: identifier.trim(),
@@ -68,12 +76,22 @@ export function LoginPage() {
         captcha_ip: showCaptcha ? (captchaResult?.ip ?? null) : null,
       });
       completeSignIn(data.access_token, data.user);
+      if (!data.user.onboarded) {
+        // 新用户先选兴趣方向，再回首页看个性化推荐（引导页可跳过）
+        navigate('/onboarding', { replace: true });
+        return;
+      }
       showToast(`欢迎回来，${data.user.username}`);
       navigate(redirectTo, { replace: true });
     } catch (cause) {
       if (cause instanceof ApiError) {
         if (cause.code === 'ACCOUNT_PENDING_DELETION') {
           setPendingDeletion(true);
+        }
+        if (cause.code === 'EMAIL_NOT_VERIFIED') {
+          setUnverified(true);
+          // 登录标识可能是用户名也可能是邮箱：只有邮箱才能直接触发重发
+          setUnverifiedEmail(identifier.includes('@') ? identifier.trim() : '');
         }
         // 记录一次失败：后续登录开始要求人机校验；若失败与人机校验相关则让用户重新验证
         if (
@@ -92,6 +110,20 @@ export function LoginPage() {
       }
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleResendVerification() {
+    if (resending || !unverifiedEmail) return;
+    setResending(true);
+    setResendNotice('');
+    try {
+      const data = await resendVerificationEmail(unverifiedEmail);
+      setResendNotice(data.message);
+    } catch (cause) {
+      setResendNotice(cause instanceof ApiError ? cause.message : '发送失败，请稍后重试。');
+    } finally {
+      setResending(false);
     }
   }
 
@@ -117,6 +149,27 @@ export function LoginPage() {
             <div className={styles.notice} role="status">
               该账号已申请注销，正处于冷静期。
               <Link to="/account/delete">前往撤销注销申请</Link>
+            </div>
+          )}
+
+          {unverified && (
+            <div className={styles.notice} role="status">
+              这个账号的邮箱还没有验证，请先点击验证邮件里的链接。
+              {unverifiedEmail ? (
+                <span className={styles.inlineActions}>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    onClick={() => void handleResendVerification()}
+                    disabled={resending}
+                  >
+                    {resending ? '发送中…' : '重新发送验证邮件'}
+                  </button>
+                </span>
+              ) : (
+                '请改用注册邮箱作为登录标识，再点重新发送。'
+              )}
+              {resendNotice && <span>{resendNotice}</span>}
             </div>
           )}
 

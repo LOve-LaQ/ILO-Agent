@@ -10,6 +10,7 @@
 - 真实注册/登录链路另有 tests/test_auth.py，缺 DATABASE_URL 时自动跳过。
 """
 
+import os
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -19,12 +20,19 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+# 配置默认按「生产」判定，且 `src.api.main` 在**导入期**就跑安全自检 fail-closed。
+# CI / 新 clone 没有 backend/.env（被 gitignore），若不在这里声明测试环境，
+# 连 `import app` 都会抛 RuntimeError，pytest 根本起不来。
+# 用 setdefault：本地 .env 或显式注入的 ENVIRONMENT 仍优先。
+os.environ.setdefault("ENVIRONMENT", "development")
+
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from src.api.deps import get_current_user  # noqa: E402
 from src.api.main import app  # noqa: E402
 from src.core.config import settings  # noqa: E402
+from src.core.roles import ROLE_ADMIN  # noqa: E402
 from src.models.user import User  # noqa: E402
 
 TEST_USER_ID = uuid.UUID("00000000-0000-0000-0000-0000000000a1")
@@ -70,11 +78,31 @@ def _authenticated_by_default():
     app.dependency_overrides.pop(get_current_user, None)
 
 
+def _fake_admin_user() -> User:
+    """管理员版本的测试用户（只读 id / role / is_active，不落库）"""
+    admin = _fake_current_user()
+    admin.role = ROLE_ADMIN
+    return admin
+
+
 @pytest.fixture
 def anonymous_client(raw_client: TestClient):
     """未登录客户端：临时摘掉依赖覆盖，用于验证 401 / 403"""
     app.dependency_overrides.pop(get_current_user, None)
     yield raw_client
+    app.dependency_overrides[get_current_user] = _fake_current_user
+
+
+@pytest.fixture
+def as_admin():
+    """把注入的测试用户提升为管理员。
+
+    采集任务入口（/discover/refresh*）已改为 `AdminUser` 专属：默认夹具注入的用户
+    `role` 未设置（= user），会直接吃 403。需要触发抓取的用例显式声明 `as_admin`，
+    「普通用户被拒」的用例则什么都不用加 —— 默认就是普通用户。
+    """
+    app.dependency_overrides[get_current_user] = _fake_admin_user
+    yield
     app.dependency_overrides[get_current_user] = _fake_current_user
 
 
@@ -89,6 +117,13 @@ def _force_llm_fallback(monkeypatch):
 
     monkeypatch.setattr(sm_module, "LLM_AVAILABLE", False, raising=False)
     monkeypatch.setattr(sm_module, "llm", None, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _force_console_email(monkeypatch):
+    """测试绝不真的发信：生产化后 backend/.env 配了真实 SMTP，若不压回 console，
+    注册/找回密码用例会逐封往阿里云发信（慢 + 浪费额度 + 外部依赖）。"""
+    monkeypatch.setattr(settings, "email_provider", "console")
 
 
 # 契约测试注入的是**数据库里并不存在的假用户**，落库本该整体失败；但阶段 3 引入
@@ -123,6 +158,10 @@ _REAL_DB_TEST_MODULES = {
     "test_authz.py",
     "test_email_verification.py",
     "test_admin_flags.py",
+    "test_admin_user_delete.py",
+    "test_admin_cards.py",
+    "test_interest_onboarding.py",
+    "test_bookmark_folders.py",
     # 成本账本用例要真的往 llm_usage 写行并读回（见 test_llm_cost.py）
     "test_llm_cost.py",
 }

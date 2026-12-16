@@ -53,6 +53,12 @@ export type CategoryCode = TechCard['category'];
 /** GET /discover/news 与 GET /discover/articles 的响应 */
 export type CardListResponse = components['schemas']['CardListResponse'];
 
+/** 文章筛选条的一个来源选项（公司博客 / 社区平台，含真实条数） */
+export type SourceOption = components['schemas']['SourceOption'];
+
+/** GET /discover/articles/sources 的响应 */
+export type SourceListResponse = components['schemas']['SourceListResponse'];
+
 /** GET /discover/cards/{card_id}/content 的响应：原文（README）快照 */
 export type CardContentResponse = components['schemas']['CardContentResponse'];
 

@@ -13,12 +13,18 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from src.core.config import settings
 from src.modules.discovery import tech_knowledge
 from src.services import interest_profile
 
 
 def _uid() -> uuid.UUID:
     return uuid.uuid4()
+
+
+def _fp(cards, *, model="test:embedding:2") -> str:
+    """构造画像里存的复合指纹：模型指纹|候选集签名"""
+    return f"{model}|{interest_profile.candidate_signature(cards)}"
 
 
 class _FakeKB:
@@ -212,17 +218,17 @@ def test_build_profile_computes_and_persists(monkeypatch):
 
     assert profile is not None
     assert sum(value * value for value in profile) == pytest.approx(1.0)
-    assert saved["fingerprint"] == "test:embedding:2"
+    assert saved["fingerprint"] == _fp(["card-a", "card-b"])
     assert saved["count"] == 2
     assert kb.calls == 1
 
 
 def test_build_profile_reuses_stored_profile_without_refetching_vectors(monkeypatch):
-    """指纹与卡片数都没变 → 直接复用，不再去 Qdrant 取一遍向量"""
+    """模型指纹与候选集都没变 → 直接复用，不再去 Qdrant 取一遍向量"""
     now = datetime.now(timezone.utc)
     _stub_env(monkeypatch, signals=[("card-a", 3.0, now)])
     monkeypatch.setattr(
-        interest_profile, "_load_stored", lambda uid: ([0.6, 0.8], "test:embedding:2", 1)
+        interest_profile, "_load_stored", lambda uid: ([0.6, 0.8], _fp(["card-a"]), 1)
     )
     kb = _FakeKB({"card-a": [1.0, 0.0]})
     monkeypatch.setattr(tech_knowledge, "get_knowledge_base", lambda: kb)
@@ -238,7 +244,9 @@ def test_build_profile_recomputes_when_fingerprint_changed(monkeypatch):
     now = datetime.now(timezone.utc)
     _stub_env(monkeypatch, signals=[("card-a", 3.0, now)])
     monkeypatch.setattr(
-        interest_profile, "_load_stored", lambda uid: ([0.6, 0.8], "old:embedding:2", 1)
+        interest_profile,
+        "_load_stored",
+        lambda uid: ([0.6, 0.8], _fp(["card-a"], model="old:embedding:2"), 1),
     )
     kb = _FakeKB({"card-a": [1.0, 0.0]})
     monkeypatch.setattr(tech_knowledge, "get_knowledge_base", lambda: kb)
@@ -250,15 +258,20 @@ def test_build_profile_recomputes_when_fingerprint_changed(monkeypatch):
     assert kb.calls == 1
 
 
-def test_build_profile_recomputes_when_candidate_count_changed(monkeypatch):
-    """有新的兴趣信号进来（卡片数变了）→ 画像已落后，重算"""
+def test_build_profile_recomputes_when_candidate_set_changed(monkeypatch):
+    """候选集内容变了（新增兴趣）→ 画像已落后，重算。
+
+    回归：原实现用 `source_card_count == len(candidates)` 当指纹，达到 200 上限后
+    计数恒定，画像永久冻结。现在比较候选 id 的签名，集合一变就重算。
+    """
     now = datetime.now(timezone.utc)
     _stub_env(
         monkeypatch,
         signals=[("card-a", 3.0, now), ("card-b", 1.0, now)],
     )
+    # 存的是只有 card-a 时的画像；当前信号是 card-a + card-b，签名必然不同
     monkeypatch.setattr(
-        interest_profile, "_load_stored", lambda uid: ([0.6, 0.8], "test:embedding:2", 1)
+        interest_profile, "_load_stored", lambda uid: ([0.6, 0.8], _fp(["card-a"]), 1)
     )
     kb = _FakeKB({"card-a": [1.0, 0.0], "card-b": [0.0, 1.0]})
     monkeypatch.setattr(tech_knowledge, "get_knowledge_base", lambda: kb)
@@ -268,6 +281,34 @@ def test_build_profile_recomputes_when_candidate_count_changed(monkeypatch):
 
     assert profile is not None
     assert kb.calls == 1
+
+
+def test_profile_not_frozen_when_candidates_hit_cap(monkeypatch):
+    """候选数达到上限后集合仍变化 → 必须重算（原实现因计数恒定而永久冻结）。
+
+    把上限压到 2：旧画像来自 {a,b}（计数=2），当前信号 top-2 变成 {c,d}（计数
+    仍是 2）。旧实现 `count == len == 2` 判复用，永远返回旧向量；新实现靠签名发现
+    集合变了，重新取向量。
+    """
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(settings, "interest_profile_max_candidates", 2)
+    _stub_env(
+        monkeypatch,
+        signals=[("card-c", 5.0, now), ("card-d", 4.0, now),
+                 ("card-a", 3.0, now), ("card-b", 2.0, now)],
+    )
+    monkeypatch.setattr(
+        interest_profile, "_load_stored", lambda uid: ([0.6, 0.8], _fp(["card-a", "card-b"]), 2)
+    )
+    kb = _FakeKB({"card-c": [1.0, 0.0], "card-d": [0.0, 1.0],
+                  "card-a": [0.0, 1.0], "card-b": [1.0, 0.0]})
+    monkeypatch.setattr(tech_knowledge, "get_knowledge_base", lambda: kb)
+    monkeypatch.setattr(interest_profile, "_save_profile", lambda *args, **kwargs: None)
+
+    profile = interest_profile.build_user_profile(_uid())
+
+    assert profile is not None
+    assert kb.calls == 1, "候选集变了（虽计数都=2）就必须重新取向量，不能复用冻结画像"
 
 
 # ---------------------------------------------------------------- 信号源约束
@@ -322,3 +363,40 @@ def test_collect_signals_reads_only_card_targeted_activities(monkeypatch):
     # 会话维度的动作不得出现在卡片查询里（它们应由 learning_sessions 表提供）
     for action in ("start_session", "submit_quiz", "complete_session"):
         assert action not in activity_sql
+
+
+# ---------------------------------------------------------------- 学习成效反哺
+
+
+def test_session_signal_weight_maps_quiz_score_to_weight():
+    """测验得分调节会话权重：学得好加权、学得差降权但不清零"""
+    base = interest_profile._SESSION_WEIGHT
+    assert interest_profile.session_signal_weight(None) == pytest.approx(base)
+    assert interest_profile.session_signal_weight(0.0) == pytest.approx(base * 0.6)
+    assert interest_profile.session_signal_weight(0.5) == pytest.approx(base)
+    assert interest_profile.session_signal_weight(1.0) == pytest.approx(base * 1.4)
+    # 单调递增：分越高，对画像的贡献越大
+    weights = [interest_profile.session_signal_weight(s) for s in (0.0, 0.3, 0.6, 1.0)]
+    assert weights == sorted(weights)
+
+
+def test_session_signal_weight_tolerates_dirty_scores():
+    """越界 / NaN / 非数值一律按无成绩处理，不让脏数据把画像算歪"""
+    base = interest_profile._SESSION_WEIGHT
+    for dirty in (float("nan"), float("inf"), -1.0, 2.0, "not-a-number", object()):
+        assert interest_profile.session_signal_weight(dirty) == pytest.approx(base)
+
+
+def test_collect_signals_selects_quiz_score_for_sessions(monkeypatch):
+    """学习会话查询必须带上 quiz_score 列，否则「成效反哺」只是空谈"""
+    statements: list[str] = []
+    monkeypatch.setattr(
+        interest_profile,
+        "get_session_factory",
+        lambda: (lambda: _RecordingSession(statements)),
+    )
+
+    interest_profile.collect_signals(_uid())
+
+    session_sql = next(sql for sql in statements if "learning_sessions" in sql)
+    assert "learning_sessions.quiz_score" in session_sql

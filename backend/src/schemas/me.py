@@ -49,6 +49,10 @@ class BookmarkItem(BaseModel):
 
     item_id: str
     created_at: datetime
+    folder_id: Optional[str] = Field(None, description="所属分类 id；null 表示未分类")
+    folder_name: Optional[str] = Field(None, description="所属分类名（未分类时为 null）")
+    note: Optional[str] = Field(None, description="收藏备注")
+    status: str = Field("unread", description="阅读状态：unread 待看 | read 已读")
     card: Optional[TechCard] = Field(
         None, description="卡片快照；知识库/缓存都取不到时为 null（收藏不因卡片失效而消失）"
     )
@@ -72,6 +76,93 @@ class BookmarkMutationResponse(BaseModel):
     item_id: str
     bookmarked: bool
     changed: bool = Field(..., description="本次调用是否真的改变了状态（幂等重复点击时为 false）")
+
+
+class BookmarkFolderItem(BaseModel):
+    """一个自定义收藏分类（含该分类下的收藏数量）"""
+
+    id: str
+    name: str
+    count: int = Field(0, description="该分类下的收藏数量")
+    created_at: datetime
+
+
+class BookmarkFolderListResponse(BaseModel):
+    """GET /me/bookmark-folders 响应"""
+
+    items: List[BookmarkFolderItem]
+    count: int = Field(..., description="分类数量")
+    total_bookmarks: int = Field(..., description="全部收藏数量")
+    uncategorized_count: int = Field(..., description="未分类收藏数量")
+
+
+class BookmarkFolderCreateRequest(BaseModel):
+    """POST /me/bookmark-folders 请求体"""
+
+    name: str = Field(..., min_length=1, max_length=30, description="分类名（1~30 字符，同一用户不可重名）")
+
+
+class BookmarkFolderUpdateRequest(BaseModel):
+    """PATCH /me/bookmark-folders/{folder_id} 请求体"""
+
+    name: str = Field(..., min_length=1, max_length=30, description="新分类名")
+
+
+class BookmarkUpdateRequest(BaseModel):
+    """PATCH /me/bookmarks/{item_id} 请求体
+
+    字段为「可选提供」：只有显式传入的字段会被修改；`folder_id: null` 表示移回未分类，
+    `note: null` 或空字符串表示清空备注。
+    """
+
+    folder_id: Optional[str] = Field(None, description="目标分类 id；显式传 null 表示移回未分类")
+    note: Optional[str] = Field(None, max_length=500, description="备注（最多 500 字）；显式传 null 清空")
+    status: Optional[Literal["unread", "read"]] = Field(None, description="阅读状态：unread 待看 | read 已读")
+
+
+class BookmarkUpdateResponse(BaseModel):
+    """PATCH /me/bookmarks/{item_id} 响应"""
+
+    item_id: str
+    folder_id: Optional[str] = None
+    folder_name: Optional[str] = None
+    note: Optional[str] = None
+    status: str
+
+
+# ==================== 新用户兴趣 onboarding ====================
+
+
+class InterestOption(BaseModel):
+    """onboarding 可选的兴趣方向（= 受控分类去掉 other）"""
+
+    key: str
+    label: str
+    description: str = ""
+    count: int = Field(0, description="知识库中该方向的卡片数量")
+
+
+class InterestOptionsResponse(BaseModel):
+    """GET /me/interests 响应"""
+
+    options: List[InterestOption]
+    selected: List[str] = Field(default_factory=list, description="当前已选方向")
+    onboarded: bool = Field(False, description="是否已完成（或跳过）引导")
+    max_topics: int = Field(..., description="最多可选方向数")
+
+
+class InterestUpdateRequest(BaseModel):
+    """PUT /me/interests 请求体：空数组表示「跳过引导」，不强制选择"""
+
+    topics: List[str] = Field(default_factory=list, description="所选方向 key 列表")
+
+
+class InterestUpdateResponse(BaseModel):
+    """PUT /me/interests 响应"""
+
+    topics: List[str]
+    onboarded: bool
+    message: str
 
 
 # ==================== 学习记录 ====================

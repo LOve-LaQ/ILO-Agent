@@ -39,6 +39,23 @@ cd backend
 `pytest.ini` 里配了 `addopts = -m "not eval"`，默认把 `eval` 标记的用例 **deselect**，
 以维持项目「默认 `pytest` 零 LLM 调用」的既有契约。只有显式 `-m eval` 才真正调用模型。
 
+### CI 集成
+
+两个 workflow 分工，**常规 CI 永远不会花钱**：
+
+| Workflow | 触发 | 跑什么 | 需要密钥 |
+| --- | --- | --- | --- |
+| `.github/workflows/ci.yml` | push / PR 到 main | `pytest -q -m "not eval"`（离线确定性测试） | 否 |
+| `.github/workflows/eval-gate.yml` | push main / 仓内 PR / 每天 UTC 03:00 / 手动 | `pytest -m eval -v`（LLM 质量门禁） | `DEEPSEEK_API_KEY`（必需）、`ALIYUN_API_KEY`（可选） |
+
+- **启用门禁**：在 GitHub 仓库 Settings → Secrets and variables → Actions 添加
+  `DEEPSEEK_API_KEY`（裁判）。生成侧的 `ALIYUN_API_KEY` 不配也可 —— runner 会自动回退到
+  DeepSeek，只是生成与裁判同源，失去「不同源避免自偏好」的保障。
+- **没配密钥时**：eval job 整体跳过（不是通过、也不是失败），CI 会打印 warning。
+  fork 的 PR 拿不到 secrets，job 同样不启动，避免「静默 skip 被误读成评测通过」。
+- **为什么还加定时触发**：judge 走的是外部模型服务，模型本身可能悄悄升级导致输出漂移；
+  定期跑能发现「代码没动但分数掉了」的情况。
+
 ## 裁判为什么用 DeepSeek 而不是 summary_llm
 
 生成侧是通义千问（`summary_llm`）。若裁判也用同一个模型，会带 **自偏好偏差**，

@@ -1,7 +1,8 @@
 import clsx from 'clsx';
 
-import type { CardTab } from '../../../shared/types/card';
+import type { CardTab, SourceOption } from '../../../shared/types/card';
 import { TIME_RANGES, type TimeRange } from '../store';
+import { SourceChips } from './SourceChips';
 import styles from './Toolbar.module.css';
 
 const TITLE: Record<CardTab, string> = {
@@ -11,7 +12,7 @@ const TITLE: Record<CardTab, string> = {
 
 const META: Record<CardTab, string> = {
   repo: 'GitHub 近 7 天高星仓库 · 通义千问中文摘要',
-  article: '聚合 Hacker News · Lobsters · dev.to · Stack Overflow · 通义千问中文摘要',
+  article: '聚合 AI 实验室博客 · arXiv · Hacker News 等 · 通义千问中文摘要',
 };
 
 interface ToolbarProps {
@@ -23,6 +24,16 @@ interface ToolbarProps {
   onRefresh: () => void;
   shuffleDisabled: boolean;
   refreshDisabled: boolean;
+  /**
+   * 是否展示「抓取最新」。抓取是管理员专属的高成本操作，未登录 / 普通用户
+   * 直接不渲染这个按钮 —— 后端 `AdminUser` 才是真正的边界，这里只是别给出误导。
+   */
+  canRefresh: boolean;
+  /** 来源筛选：可选列表由后端下发（`/articles/sources`），前端不硬编码公司名单 */
+  sourceOptions: SourceOption[];
+  selectedSources: string[];
+  onToggleSource: (key: string) => void;
+  onClearSources: () => void;
 }
 
 export function Toolbar({
@@ -33,6 +44,11 @@ export function Toolbar({
   onRefresh,
   shuffleDisabled,
   refreshDisabled,
+  canRefresh,
+  sourceOptions,
+  selectedSources,
+  onToggleSource,
+  onClearSources,
 }: ToolbarProps) {
   return (
     <div className={styles.toolbar}>
@@ -53,14 +69,16 @@ export function Toolbar({
         >
           ↻
         </button>
-        <button
-          className="btn btn-primary"
-          type="button"
-          onClick={onRefresh}
-          disabled={refreshDisabled}
-        >
-          🛰 抓取最新
-        </button>
+        {canRefresh && (
+          <button
+            className="btn btn-primary"
+            type="button"
+            onClick={onRefresh}
+            disabled={refreshDisabled}
+          >
+            🛰 抓取最新
+          </button>
+        )}
       </div>
 
       {/* 时间范围仅对文章视图生效 */}
@@ -77,6 +95,18 @@ export function Toolbar({
             </button>
           ))}
         </div>
+      )}
+
+      {/* 来源筛选（仅文章视图）。选项来自后端，条数是知识库里真实的数量 ——
+          某个源连续抓取失败时不会还挂着一个点了必然空页的按钮。
+          多选是硬过滤（后端按 source_platform 过滤），不是排序权重。 */}
+      {activeTab === 'article' && sourceOptions.length > 0 && (
+        <SourceChips
+          options={sourceOptions}
+          selected={selectedSources}
+          onToggle={onToggleSource}
+          onClear={onClearSources}
+        />
       )}
     </div>
   );

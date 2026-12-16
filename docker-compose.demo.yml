@@ -1,0 +1,72 @@
+# ILO-Agent —— 公网演示专用覆盖配置（cpolar 隧道给面试官看）
+#
+# 用法（在项目根目录）：
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml up -d
+# 停掉演示、回到默认配置：
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml down
+#
+# 【为什么不直接改 docker-compose.yml / backend/.env】
+# 演示只是临时场景，不该污染正式部署配置与你本机开发配置。本文件用 compose 的
+# 覆盖机制临时下调防护，"关掉的部分"仅在这个文件被显式加载时生效。
+#
+# 【为什么四个开关都要设】
+# 线上 compose 写死了 ENVIRONMENT=production 且单端口同源会被强制视为生产，
+# 生产自检会拦下"假验证码凭证 / console 邮件 / 本地回跳域名"。演示环境没有真实
+# VAPTCHA / SMTP 凭证，只能显式关掉自检与人机校验，否则面试官连注册都过不去。
+# 同时保留 COOKIE_SECURE=false：cpolar 给的是 https 域名，浏览器能正常收发
+# Cookie；显式关 Secure 是为了兼容"当前旧镜像"——它不认识新版的自检开关，
+# 靠 development + 关 Secure 两处保险也能起来（新旧代码都兼容）。
+#
+# 【安全边界】这份配置只用于临时演示。正式上线删掉本文件、按 README 配齐
+# 真实凭证后，用默认 compose 启动即可拉满全部防护。
+
+services:
+  api:
+    environment:
+      # 让自检与验证码校验降级：新旧镜像都认 development
+      ENVIRONMENT: development
+      # 关掉人机校验：本机是假 VAPTCHA 凭证，开着会让注册/找回必失败
+      CAPTCHA_PROVIDER: "off"
+      # 新版代码用它跳过 fail-closed 自检；旧镜像忽略这个键，靠上面两处保险
+      SECURITY_SELFCHECK_ENABLED: "false"
+      # 显式关 Secure：兼容 cpolar 隧道与旧镜像，避免登录态 Cookie 收发异常
+      COOKIE_SECURE: "false"
+
+      # ---- 邮件里的回跳地址 ----
+      # 不配就落到 config 默认值 http://127.0.0.1:5173：重置密码 / 邮箱确认的链接
+      # 会把用户带回他自己的本机，点开是「无法访问此页面」。这类错配在本地开发时
+      # 完全看不出来（本机恰好就是 5173），只有域名上线后才会暴露。
+      FRONTEND_BASE_URL: https://iloknowledge.cn
+      # 两个域名都在用（根域与 demo 子域），显式列全。前端走相对路径 /api/v1，
+      # 同源请求本来不经过 CORS；这里是为了万一出现绝对地址请求时不至于被拦。
+      CORS_ALLOW_ORIGINS: https://iloknowledge.cn,https://demo.iloknowledge.cn
+
+      # ---- 出网代理：容器默认不继承宿主机代理，直连 GitHub 会被墙 ----
+      # 症状：/discover/rankings 显示「GitHub 暂时不可达…下面是本机知识库快照」。
+      # 容器内的 127.0.0.1 指向容器自身，必须用 host.docker.internal 回宿主机。
+      # 代理端口随 Clash/V2Ray 重启变化：改了端口就在项目根 .env 写一行
+      #   ILO_HTTP_PROXY=http://host.docker.internal:<新端口>
+      # 覆盖下面的默认值（52893 是本机当前 Clash 端口）。
+      HTTP_PROXY: ${ILO_HTTP_PROXY:-http://host.docker.internal:52893}
+      HTTPS_PROXY: ${ILO_HTTP_PROXY:-http://host.docker.internal:52893}
+      http_proxy: ${ILO_HTTP_PROXY:-http://host.docker.internal:52893}
+      https_proxy: ${ILO_HTTP_PROXY:-http://host.docker.internal:52893}
+      # 【必须排除内部服务】否则 postgres/redis/qdrant 连接会被代理劫持，应用直接起不来
+      NO_PROXY: 127.0.0.1,localhost,::1,postgres,redis,qdrant
+      no_proxy: 127.0.0.1,localhost,::1,postgres,redis,qdrant
+
+    volumes:
+      # 【为什么挂源码而不是重建镜像】本机 Docker Desktop 的构建代理指向一个已失效的
+      # 端口（拉不到 node/python 基础镜像），重建会直接失败。演示场景下把当前源码与
+      # 前端产物挂进容器，等价于「新代码跑起来」，且秒级生效。
+      # 冲突时以宿主机文件为准 —— 正式部署请删掉这两行，走正常的 docker build。
+      - ./backend/src:/app/src:ro
+      - ./frontend/dist:/app/frontend/dist:ro
+      # 迁移脚本也要挂：镜像里的 alembic/versions 是构建时的快照，新增版本后不挂载
+      # 就得每次 `docker compose cp`，而漏掉一次的后果是 `alembic upgrade head`
+      # 报「找不到某个 revision」—— 那时人已经在排查别的问题了。
+      - ./backend/alembic:/app/alembic:ro
+      # 【日志必须落到宿主机】`docker compose up` 重建容器会连整个可写层一起丢掉，
+      # 而排查「采集为什么没抓到 README」恰恰只能靠事后翻日志 —— 不挂卷的话，
+      # 那批证据在你下次 `up -d` 之后就不存在了。可写挂载（不带 :ro），容器要往里写。
+      - ./backend/logs:/app/logs

@@ -17,8 +17,8 @@ type Phase = 'verifying' | 'done' | 'error';
  * 【为什么重复执行是安全的】React StrictMode 会故意把 effect 跑两遍，这里不做
  * 去重 —— 靠的是后端的幂等性，而不是前端的小聪明。
  *
- * 【为什么成功与否都不影响使用】注册并不要求邮箱已验证：这一页只决定
- * 「将来忘了密码时找不找得回」，不改变账号现在能不能用。
+ * 【验证是登录前提】确认成功后账号才允许登录；未验证时登录会被后端以
+ * 403 EMAIL_NOT_VERIFIED 拦下，并引导到这里对应的重发入口。
  */
 export function VerifyEmailPage() {
   const [searchParams] = useSearchParams();
@@ -32,7 +32,7 @@ export function VerifyEmailPage() {
   useEffect(() => {
     if (!token) {
       setPhase('error');
-      setMessage('确认链接不完整（缺少令牌），请登录后在「账号安全」页重新发送。');
+      setMessage('确认链接不完整（缺少令牌），请在登录页重新发送验证邮件。');
       return;
     }
 
@@ -73,7 +73,7 @@ export function VerifyEmailPage() {
         </div>
 
         <h1 className={styles.title}>确认邮箱</h1>
-        <p className={styles.sub}>确认之后，忘记密码时才能收到重置链接。</p>
+        <p className={styles.sub}>确认之后即可登录 ILO-Agent。</p>
 
         <div className={styles.form}>
           {phase === 'verifying' && (
@@ -83,9 +83,14 @@ export function VerifyEmailPage() {
           )}
 
           {phase === 'done' && (
-            <div className={styles.notice} role="status">
-              {message}
-            </div>
+            <>
+              <div className={styles.notice} role="status">
+                {message}
+              </div>
+              <Link to="/login" className={`btn btn-primary ${styles.submit}`}>
+                去登录
+              </Link>
+            </>
           )}
 
           {phase === 'error' && (
@@ -111,7 +116,7 @@ export function VerifyEmailPage() {
         </p>
         {phase === 'error' && (
           <p className={styles.quietFoot}>
-            链接过期也没关系：登录后在「账号安全」页可以重新发送确认邮件。
+            链接过期也没关系：在登录页输入注册邮箱，点击「重新发送验证邮件」即可。
           </p>
         )}
       </div>

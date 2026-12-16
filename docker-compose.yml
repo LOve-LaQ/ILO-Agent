@@ -41,6 +41,16 @@ services:
       <<: *app-env
     ports:
       - "${API_PORT:-8000}:8000"
+    healthcheck:
+      # 用镜像里必然存在的 python 打 /health，不额外依赖 curl。
+      # /health 恒返回 200（依赖故障体现在 body.status=degraded），这里只探「进程能服务」；
+      # 具体的 redis/postgres/qdrant 状态看 /health 的 checks 字段。
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      # 冷启动要初始化 LLM 客户端，10~20s 才真正可服务；宽限期内容易误判
+      start_period: 45s
     depends_on:
       redis:
         condition: service_healthy

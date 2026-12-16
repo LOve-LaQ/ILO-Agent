@@ -21,6 +21,7 @@ from src.core.db import get_session_factory, is_database_configured
 from src.models.engagement import UserActivity
 from src.models.learning import ChatMessage, LearningSession
 from src.models.user import User
+from tests._auth_helpers import register_and_login
 
 pytestmark = pytest.mark.skipif(
     not is_database_configured(),
@@ -42,9 +43,7 @@ def _payload() -> dict:
 
 
 def _register(client) -> dict:
-    resp = client.post("/api/v1/auth/register", json=_payload())
-    assert resp.status_code == 201, resp.text
-    return resp.json()
+    return register_and_login(client, _payload())
 
 
 def _hdr(token: str) -> dict:
