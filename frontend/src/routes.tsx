@@ -102,6 +102,8 @@ function DiscoveryRoute() {
     <DiscoveryPage
       accountSlot={<AccountMenu />}
       isAdmin={user?.role === 'admin'}
+      isAuthenticated={Boolean(user)}
+      interestTopics={user?.interest_topics ?? []}
     />
   );
 }

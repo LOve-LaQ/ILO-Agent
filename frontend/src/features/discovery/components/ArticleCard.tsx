@@ -58,6 +58,14 @@ export function ArticleCard({ card, onStartLearning }: ArticleCardProps) {
         {cardText(card)}
       </p>
 
+      {/* 个性化推荐理由：仓库卡与文章卡同形，仅登录且有画像时后端下发 */}
+      {card.recommend_reason ? (
+        <p className={styles.reason}>
+          <span className={styles.reasonLabel}>为你推荐</span>
+          {card.recommend_reason}
+        </p>
+      ) : null}
+
       <div className={styles.tags}>
         {card.category ? (
           <span className={clsx(styles.tag, styles.cat)}>{catLabel(card.category)}</span>

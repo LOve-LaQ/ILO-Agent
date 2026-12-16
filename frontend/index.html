@@ -5,7 +5,7 @@
     <!-- viewport-fit=cover：让页面延伸到刘海屏/圆角屏，配合 env(safe-area-inset-*) 使用。
          不加 maximum-scale：禁止缩放会破坏无障碍，改用 16px 输入框避免 iOS 聚焦时自动放大 -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="description" content="ILO 技术情报官：抓取前沿技术资讯、AI 中文讲解、测验巩固与间隔复习。" />
+    <meta name="description" content="ILO 技术情报官：自动抓取 GitHub / Hacker News / AI 实验室的新项目，中文摘要、溯源式解读与兴趣个性化推荐。" />
     <!-- 移动端浏览器 / 内置 WebView 的地址栏配色，避免顶部一条与页面割裂的白边 -->
     <meta name="theme-color" content="#f7f7f8" />
     <meta name="color-scheme" content="light" />
@@ -16,14 +16,45 @@
     <meta name="apple-mobile-web-app-title" content="ILO 情报官" />
     <!-- 关掉 iOS 对电话/邮箱的自动识别，避免用户名、邮箱被渲染成蓝色链接 -->
     <meta name="format-detection" content="telephone=no, email=no, address=no" />
-    <!-- PWA：手机「添加到主屏幕」后以独立窗口全屏打开，不显示地址栏 -->
+    <!-- PWA：手机「添加到主屏幕」后以独立窗口打开，不显示地址栏 -->
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
     <title>ILO 技术情报官 · AI 技术情报与学习助手</title>
+    <!-- 首屏启动骨架：JS 下载解析前先画出导航条 + 卡片骨架，避免长时间白屏。
+         样式全部内联且限定在 #ilo-boot 下，React 挂载后会整体替换 #root 内容。 -->
+    <style>
+      html, body { margin: 0; background: #f7f7f8; }
+      #ilo-boot { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; color: #19191d; }
+      #ilo-boot .ilo-nav { height: 60px; display: flex; align-items: center; gap: 9px; padding: 0 24px; background: #fff; border-bottom: 1px solid #e9e9ec; }
+      #ilo-boot .ilo-mark { width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; background: linear-gradient(135deg, #6d6df0, #4a4ab2); color: #fff; font-size: 13px; font-weight: 700; }
+      #ilo-boot .ilo-brand { font-size: 15.5px; font-weight: 700; letter-spacing: .2px; }
+      #ilo-boot .ilo-wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+      #ilo-boot .ilo-title { width: 220px; height: 19px; border-radius: 5px; background: #e9e9ec; margin: 24px 0 14px; }
+      #ilo-boot .ilo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; padding-bottom: 36px; }
+      #ilo-boot .ilo-card { position: relative; overflow: hidden; height: 196px; background: #fff; border: 1px solid #e9e9ec; border-radius: 14px; box-shadow: 0 1px 2px rgba(24,24,27,.04); }
+      #ilo-boot .ilo-card::after { content: ''; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(90,90,120,.07), transparent); animation: ilo-shimmer 1.4s infinite; }
+      @keyframes ilo-shimmer { 0% { transform: translateX(-100%); } 100% { transform: translateX(100%); } }
+      @media (max-width: 860px) { #ilo-boot .ilo-grid { grid-template-columns: minmax(0, 1fr); } }
+      @media (max-width: 640px) { #ilo-boot .ilo-nav { padding: 0 14px; } #ilo-boot .ilo-wrap { padding: 0 14px; } }
+      @media (prefers-reduced-motion: reduce) { #ilo-boot .ilo-card::after { animation: none; display: none; } }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="ilo-boot" aria-hidden="true">
+        <div class="ilo-nav"><span class="ilo-mark">I</span><span class="ilo-brand">ILO 技术情报官</span></div>
+        <div class="ilo-wrap">
+          <div class="ilo-title"></div>
+          <div class="ilo-grid">
+            <div class="ilo-card"></div>
+            <div class="ilo-card"></div>
+            <div class="ilo-card"></div>
+            <div class="ilo-card"></div>
+          </div>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

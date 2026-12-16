@@ -1,4 +1,4 @@
-import { useCallback, useEffect, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 
 import { useToastStore } from '../../components/ui/toastStore';
 import { ApiError } from '../../shared/api/client';
@@ -8,6 +8,12 @@ import { useLearningSession } from '../learning/hooks/useLearningSession';
 import { CardGrid } from './components/CardGrid';
 import { EmptyState } from './components/EmptyState';
 import { ErrorState } from './components/ErrorState';
+import {
+  FeedReasonBar,
+  FirstVisitGuide,
+  isGuideDismissed,
+  rememberGuideDismissed,
+} from './components/FeedGuide';
 import { NavBar } from './components/NavBar';
 import { RankingPanel } from './components/RankingPanel';
 import { SearchPanel } from './components/SearchPanel';
@@ -28,6 +34,10 @@ interface DiscoveryPageProps {
    * 非管理员不渲染「抓取最新」按钮 —— 发现页同样不 import auth，由组合根传值。
    */
   isAdmin?: boolean;
+  /** 是否已登录（组合根传入）：决定引导文案给出「注册/登录」还是「开始探索」 */
+  isAuthenticated?: boolean;
+  /** 登录用户在 onboarding 选择的兴趣方向 key（用于说明推荐依据） */
+  interestTopics?: string[];
 }
 
 /**
@@ -38,7 +48,12 @@ interface DiscoveryPageProps {
  * 而且它们回答的是同一个问题：**现在有什么值得学** —— 卡片是随机抽样，
  * 榜单是排名，只是同一件事的两种看法。
  */
-export function DiscoveryPage({ accountSlot, isAdmin = false }: DiscoveryPageProps) {
+export function DiscoveryPage({
+  accountSlot,
+  isAdmin = false,
+  isAuthenticated = false,
+  interestTopics = [],
+}: DiscoveryPageProps) {
   const activeView = useDiscoveryStore((state) => state.activeView);
   const timeRange = useDiscoveryStore((state) => state.timeRange);
   const articleSources = useDiscoveryStore((state) => state.articleSources);
@@ -102,6 +117,17 @@ export function DiscoveryPage({ accountSlot, isAdmin = false }: DiscoveryPagePro
   const hasItems = items.length > 0;
   const errorMessage = error instanceof ApiError ? error.message : '加载失败，请稍后重试';
 
+  // 首次访问引导：localStorage 没有「已收起」标记时才展示；点任意关闭入口即永久收起。
+  // 用惰性初始化而不是 effect，避免首帧闪一下再消失。
+  const [showGuide, setShowGuide] = useState(() => !isGuideDismissed());
+  const dismissGuide = useCallback(() => {
+    rememberGuideDismissed();
+    setShowGuide(false);
+  }, []);
+
+  // 个性化是否生效以数据为准：后端只有按画像排序命中时才给卡片写 recommend_reason
+  const personalized = items.some((item) => Boolean(item.recommend_reason));
+
   return (
     <>
       <NavBar
@@ -124,6 +150,10 @@ export function DiscoveryPage({ accountSlot, isAdmin = false }: DiscoveryPagePro
           <SearchPanel />
         ) : (
           <>
+            {showGuide && !isError && (
+              <FirstVisitGuide isAuthenticated={isAuthenticated} onDismiss={dismissGuide} />
+            )}
+
             <Toolbar
               activeTab={tab}
               timeRange={timeRange}
@@ -138,6 +168,14 @@ export function DiscoveryPage({ accountSlot, isAdmin = false }: DiscoveryPagePro
               onToggleSource={toggleArticleSource}
               onClearSources={clearArticleSources}
             />
+
+            {!isError && hasItems && (
+              <FeedReasonBar
+                personalized={personalized}
+                isAuthenticated={isAuthenticated}
+                topics={interestTopics}
+              />
+            )}
 
             {showSkeleton && <SkeletonGrid />}
             {!isPending && !isError && hasItems && (

@@ -17,15 +17,16 @@ interface EmptyStateProps {
   onClearFilters?: () => void;
 }
 
-/** 知识库为空时的引导态 */
+/** 知识库为空时的引导态：标题说清现状，正文只给一个能执行的下一步 */
 export function EmptyState({ canRefresh = false, filtered = false, onClearFilters }: EmptyStateProps) {
   if (filtered) {
     return (
       <div className={styles.empty}>
         <div className={styles.big}>🔍</div>
-        <p>选中的来源暂时没有文章</p>
+        <h2 className={styles.title}>选中的来源暂时没有文章</h2>
+        <p className={styles.desc}>换个来源，或清空筛选看看全部文章。</p>
         {onClearFilters && (
-          <button className="btn" type="button" onClick={onClearFilters}>
+          <button className={`btn btn-primary ${styles.action}`} type="button" onClick={onClearFilters}>
             查看全部来源
           </button>
         )}
@@ -37,9 +38,21 @@ export function EmptyState({ canRefresh = false, filtered = false, onClearFilter
     <div className={styles.empty}>
       <div className={styles.big}>🛰</div>
       {canRefresh ? (
-        <p>知识库还是空的，点右上角「抓取最新」拉取第一批技术卡片</p>
+        <>
+          <h2 className={styles.title}>知识库还是空的</h2>
+          <p className={styles.desc}>
+            点右上角「抓取最新」拉取第一批技术卡片；抓完会在这里按中文摘要展示。
+          </p>
+        </>
       ) : (
-        <p>知识库还在准备中，稍后再来刷新看看</p>
+        <>
+          <h2 className={styles.title}>内容正在准备中</h2>
+          <p className={styles.desc}>
+            首批技术卡片还在采集与整理，稍后刷新看看。
+            <br />
+            也可以先去「榜单」逛逛近期上升最快的开源项目。
+          </p>
+        </>
       )}
     </div>
   );
