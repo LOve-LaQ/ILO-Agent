@@ -10,10 +10,10 @@
 - 业务异常统一抛 ILOException，由全局处理器归一为 {code, message, detail}
 """
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, Depends, Query, Request
-from typing import Awaitable, Callable, Dict, Any, List, Optional
+from typing import Awaitable, Callable, Dict, Any, List, Literal, Optional
 import asyncio
 import hashlib
 import json
@@ -47,6 +47,7 @@ from src.schemas.discover import (
     SourceListResponse,
     TaskAcceptedResponse,
     TaskProgressResponse,
+    TrendingResponse,
 )
 from src.services import task_runner
 from src.services.activity_service import log_activity_async
@@ -1340,6 +1341,112 @@ async def get_github_rankings(
         "stale": source == "stale",
         "fetched_at": payload.get("fetched_at"),
         "languages": language_options(),
+        "note": note,
+    }
+
+
+@router.get(
+    "/rankings/trending",
+    response_model=TrendingResponse,
+    dependencies=[Depends(rate_limit(RANKING_IP))],
+)
+async def get_trending_rankings(
+    scope: Literal["all", "zh"] = Query(
+        "all", description="all=全语言榜 | zh=中文社区榜"
+    ),
+    day: Optional[date] = Query(
+        None, description="快照日期（UTC，YYYY-MM-DD）；缺省取最近一天"
+    ),
+) -> Dict[str, Any]:
+    """GitHub 官方日榜（日收藏增长榜）：每日归档的 github.com/trending 快照
+
+    ## 口径
+    `stars_today` 直接沿用 GitHub Trending 页面给出的当日新增 star，不做差分；
+    只覆盖官方榜单上的项目（每天约 12~25 条），不是全站排名。
+
+    ## 为什么只读本地表
+    快照由 `trending_scheduler` 每天 UTC 00:20 抓一次入库，接口零外部请求：
+    GitHub 改版 / 限流 / 断网都只影响第二天的快照能不能更新，不会让页面打不开。
+    当天缺数据时返回最近一次成功快照并标注 `stale`，前端展示快照日期。
+    """
+    from src.services import trending_store
+
+    available_days = await asyncio.to_thread(trending_store.list_days, scope)
+    snapshot = await asyncio.to_thread(trending_store.get_snapshot, scope, day)
+
+    if snapshot is None:
+        if day is not None:
+            note = f"没有 {day.isoformat()} 的官方日榜快照。"
+        else:
+            note = "还没有官方日榜快照，每天 UTC 00:20 会自动抓取 github.com/trending。"
+        if available_days:
+            note += f"可选日期：{'、'.join(available_days)}。"
+        return {
+            "scope": scope,
+            "day": None,
+            "captured_at": None,
+            "items": [],
+            "item_count": 0,
+            "available_days": available_days,
+            "source": "unavailable",
+            "stale": False,
+            "note": note,
+        }
+
+    items: List[Dict[str, Any]] = []
+    for raw in snapshot.get("items") or []:
+        if not isinstance(raw, dict):
+            continue
+        full_name = str(raw.get("full_name") or "")
+        url = str(raw.get("url") or "")
+        if not full_name or not url:
+            continue
+        items.append(
+            {
+                "rank": int(raw.get("rank") or len(items) + 1),
+                "full_name": full_name,
+                "url": url,
+                "description": raw.get("description") or None,
+                "stars_today": int(raw.get("stars_today") or 0),
+                "stars_total": int(raw.get("stars_total") or 0),
+                "language": raw.get("language") or None,
+                "sponsored": bool(raw.get("sponsored")),
+                "card_id": None,
+                "has_explanation": False,
+                "summary_cn": None,
+            }
+        )
+
+    # 与知识库联动：命中的仓库带出 card_id 与中文摘要（未收录的保持 null）
+    try:
+        mapping = await asyncio.to_thread(
+            trending_store.match_in_library, [item["full_name"] for item in items]
+        )
+    except Exception as exc:  # noqa: BLE001 - 匹配失败不影响榜单展示
+        logger.warning(f"[WARN] 官方日榜匹配知识库失败: {exc}")
+        mapping = {}
+    for item in items:
+        item["card_id"] = mapping.get(item["full_name"].lower())
+    await _mark_explained(items)
+
+    today = datetime.now(timezone.utc).date()
+    stale = snapshot.get("day") != today.isoformat()
+    note = (
+        "数据来自 GitHub Trending 官方日榜页面快照（stars today 为 GitHub 统计的当日新增 star），"
+        "只覆盖官方榜单上的项目，不是全站排名。"
+    )
+    if stale:
+        note += f" 今日快照尚未生成，这里展示的是 {snapshot.get('day')} 的数据。"
+
+    return {
+        "scope": scope,
+        "day": snapshot.get("day"),
+        "captured_at": snapshot.get("captured_at"),
+        "items": items,
+        "item_count": len(items),
+        "available_days": available_days,
+        "source": "snapshot",
+        "stale": stale,
         "note": note,
     }
 

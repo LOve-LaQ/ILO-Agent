@@ -29,8 +29,20 @@ export type HomeView = CardTab | 'ranking' | 'search';
 /** 榜单窗口：近 7 天 / 近 30 天 */
 export type RankingWindow = 'week' | 'month';
 
+/** 榜单数据源：新星榜（Search API）/ 官方日榜（Trending 每日快照） */
+export type RankingSource = 'rising' | 'trending';
+
+/** 官方日榜 scope：全语言 / 中文社区 */
+export type TrendingScope = 'all' | 'zh';
+
 /** GET /discover/rankings 的响应：GitHub 新星榜 */
 export type RankingResponse = components['schemas']['RankingResponse'];
+
+/** GET /discover/rankings/trending 的响应：GitHub 官方日榜（每日快照） */
+export type TrendingResponse = components['schemas']['TrendingResponse'];
+
+/** 官方日榜的一行（stars_today 为 GitHub 官方统计的当日新增 star） */
+export type TrendingItem = components['schemas']['TrendingItem'];
 
 /** 榜单一行 */
 export type RankingItem = components['schemas']['RankingItem'];

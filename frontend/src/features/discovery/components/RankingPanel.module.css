@@ -451,3 +451,41 @@
     gap: 3px;
   }
 }
+
+/* ============ 榜单数据源切换（外层壳） ============ */
+.sourceBar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.sourceHint {
+  font-size: 12px;
+  color: var(--text-3);
+  min-width: 0;
+}
+
+/* 官方日榜：当日新增星数（正增长用暖色强调，与「累计」区分开） */
+.today {
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  font-weight: 700;
+  color: #d9480f;
+  white-space: nowrap;
+}
+
+/* 官方榜上的赞助推广位标记：保留 GitHub 原顺序，但必须让用户看得出来 */
+.promo {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #8a5a00;
+  background: #fdf6e3;
+  border: 1px solid #f2e3bc;
+  border-radius: 6px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}

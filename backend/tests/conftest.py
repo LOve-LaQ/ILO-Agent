@@ -147,6 +147,8 @@ _DB_CONSUMER_MODULES = (
     # LLM 成本账本（阶段 7）：契约测试不碰 LLM（已强制降级），但只要有调用就会记账；
     # 关掉数据库写入，避免测试往开发库的 llm_usage 表里灌假数据，污染成本面板
     "src.services.llm_usage",
+    # GitHub 官方日榜快照（每日抓取入库）：契约测试不碰开发库里的快照表
+    "src.services.trending_store",
 )
 _REAL_DB_TEST_MODULES = {
     "test_auth.py",

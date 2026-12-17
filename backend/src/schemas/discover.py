@@ -8,7 +8,7 @@
 - SimilarResponse: GET /discover/cards/{card_id}/similar 的相似推荐响应
 """
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
@@ -369,3 +369,48 @@ class SimilarResponse(BaseModel):
     min_score: float = Field(..., description="本次采用的相似度下限，便于解释「为什么只有两条」")
     items: List[SimilarItem] = []
 
+
+
+# ==================== GitHub 官方日榜（日收藏增长榜） ====================
+
+
+class TrendingItem(BaseModel):
+    """官方日榜的一行
+
+    口径：`stars_today` 是 GitHub Trending 页面直接给出的当日增星数，
+    **不是**本站用 star 总数做的差分；`stars_total` 为页面上的累计 star。
+    """
+
+    rank: int = Field(..., ge=1, description="页面顺序（1 为榜首）")
+    full_name: str = Field(..., description="owner/repo")
+    url: str
+    description: Optional[str] = Field(None, description="页面上的简介（多为英文原文）")
+    stars_today: int = Field(0, description="GitHub 统计的当日新增 star")
+    stars_total: int = Field(0, description="累计 star 总数")
+    language: Optional[str] = None
+    sponsored: bool = Field(False, description="是否为页面上的赞助推广位")
+    card_id: Optional[str] = Field(
+        None, description="站内卡片 id（gh-<repo_id>）；未收录时为 null"
+    )
+    has_explanation: bool = Field(False, description="是否已在知识库中（有中文解读）")
+    summary_cn: Optional[str] = Field(None, description="已收录项目的中文摘要")
+
+
+class TrendingResponse(BaseModel):
+    """GET /discover/rankings/trending 响应
+
+    数据来自每日归档的 github.com/trending 页面快照（`source=snapshot`），
+    接口只读本地快照表、不实时请求 GitHub；尚无快照时 `source=unavailable`。
+    """
+
+    scope: Literal["all", "zh"] = "all"
+    day: Optional[date] = Field(None, description="快照对应的 UTC 日期")
+    captured_at: Optional[datetime] = Field(None, description="实际抓取时间")
+    items: List[TrendingItem] = []
+    item_count: int = 0
+    available_days: List[str] = Field(
+        default_factory=list, description="最近有快照的日期（倒序，最多 7 天）"
+    )
+    source: Literal["snapshot", "unavailable"] = "unavailable"
+    stale: bool = Field(False, description="快照不是今天的（当天尚未抓取或请求了历史日期）")
+    note: Optional[str] = Field(None, description="口径说明或降级说明，前端原样展示")

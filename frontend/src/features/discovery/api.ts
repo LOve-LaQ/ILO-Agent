@@ -9,6 +9,8 @@ import type {
   SourceListResponse,
   TaskAcceptedResponse,
   TaskProgressResponse,
+  TrendingResponse,
+  TrendingScope,
 } from '../../shared/types/card';
 
 /** 卡片池单次拉取条数，与原 index.html 的 limit=6 保持一致 */
@@ -85,6 +87,21 @@ export function fetchRanking(
 ): Promise<RankingResponse> {
   const query = new URLSearchParams({ window, language, limit: String(limit) });
   return api.get<RankingResponse>(`/discover/rankings?${query.toString()}`);
+}
+
+/**
+ * GET /discover/rankings/trending：GitHub 官方日榜（日收藏增长榜）
+ *
+ * 只读后端每日快照表、不穿透 GitHub；`day` 缺省取最近一天。
+ * scope 只认 all | zh（后端枚举校验，非法值 422）。
+ */
+export function fetchTrendingRanking(
+  scope: TrendingScope,
+  day?: string,
+): Promise<TrendingResponse> {
+  const params = new URLSearchParams({ scope });
+  if (day) params.set('day', day);
+  return api.get<TrendingResponse>(`/discover/rankings/trending?${params.toString()}`);
 }
 
 /** 搜索单次取 15 条：再多就不像「结果」而像列表，且每次穿透都有配额成本 */

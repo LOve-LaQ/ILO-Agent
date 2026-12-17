@@ -227,6 +227,35 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/discover/rankings/trending": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Trending Rankings
+         * @description GitHub 官方日榜（日收藏增长榜）：每日归档的 github.com/trending 快照
+         *
+         *     ## 口径
+         *     `stars_today` 直接沿用 GitHub Trending 页面给出的当日新增 star，不做差分；
+         *     只覆盖官方榜单上的项目（每天约 12~25 条），不是全站排名。
+         *
+         *     ## 为什么只读本地表
+         *     快照由 `trending_scheduler` 每天 UTC 00:20 抓一次入库，接口零外部请求：
+         *     GitHub 改版 / 限流 / 断网都只影响第二天的快照能不能更新，不会让页面打不开。
+         *     当天缺数据时返回最近一次成功快照并标注 `stale`，前端展示快照日期。
+         */
+        get: operations["get_trending_rankings_api_v1_discover_rankings_trending_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/discover/search": {
         parameters: {
             query?: never;
@@ -1416,6 +1445,23 @@ export interface paths {
          *     发现页 / 搜索 / 推荐 / 相似推荐 / 来源计数里。
          */
         patch: operations["update_card_api_v1_admin_cards__item_id__patch"];
+        trace?: never;
+    };
+    "/": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Root */
+        get: operations["root__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/health": {
@@ -3610,6 +3656,37 @@ export interface components {
             note?: string | null;
         };
         /**
+         * ServiceInfoResponse
+         * @description GET / 服务自述
+         */
+        ServiceInfoResponse: {
+            /**
+             * Service
+             * @description 服务名
+             */
+            service: string;
+            /**
+             * Version
+             * @description 版本号
+             */
+            version: string;
+            /**
+             * Status
+             * @description 运行状态
+             */
+            status: string;
+            /**
+             * Docs
+             * @description Swagger 文档路径
+             */
+            docs: string;
+            /**
+             * Health
+             * @description 健康检查路径
+             */
+            health: string;
+        };
+        /**
          * SessionContext
          * @description 会话初始上下文
          */
@@ -4132,6 +4209,125 @@ export interface components {
              */
             expires_in: number;
             user: components["schemas"]["UserPublic"];
+        };
+        /**
+         * TrendingItem
+         * @description 官方日榜的一行
+         *
+         *     口径：`stars_today` 是 GitHub Trending 页面直接给出的当日增星数，
+         *     **不是**本站用 star 总数做的差分；`stars_total` 为页面上的累计 star。
+         */
+        TrendingItem: {
+            /**
+             * Rank
+             * @description 页面顺序（1 为榜首）
+             */
+            rank: number;
+            /**
+             * Full Name
+             * @description owner/repo
+             */
+            full_name: string;
+            /** Url */
+            url: string;
+            /**
+             * Description
+             * @description 页面上的简介（多为英文原文）
+             */
+            description?: string | null;
+            /**
+             * Stars Today
+             * @description GitHub 统计的当日新增 star
+             * @default 0
+             */
+            stars_today: number;
+            /**
+             * Stars Total
+             * @description 累计 star 总数
+             * @default 0
+             */
+            stars_total: number;
+            /** Language */
+            language?: string | null;
+            /**
+             * Sponsored
+             * @description 是否为页面上的赞助推广位
+             * @default false
+             */
+            sponsored: boolean;
+            /**
+             * Card Id
+             * @description 站内卡片 id（gh-<repo_id>）；未收录时为 null
+             */
+            card_id?: string | null;
+            /**
+             * Has Explanation
+             * @description 是否已在知识库中（有中文解读）
+             * @default false
+             */
+            has_explanation: boolean;
+            /**
+             * Summary Cn
+             * @description 已收录项目的中文摘要
+             */
+            summary_cn?: string | null;
+        };
+        /**
+         * TrendingResponse
+         * @description GET /discover/rankings/trending 响应
+         *
+         *     数据来自每日归档的 github.com/trending 页面快照（`source=snapshot`），
+         *     接口只读本地快照表、不实时请求 GitHub；尚无快照时 `source=unavailable`。
+         */
+        TrendingResponse: {
+            /**
+             * Scope
+             * @default all
+             * @enum {string}
+             */
+            scope: "all" | "zh";
+            /**
+             * Day
+             * @description 快照对应的 UTC 日期
+             */
+            day?: string | null;
+            /**
+             * Captured At
+             * @description 实际抓取时间
+             */
+            captured_at?: string | null;
+            /**
+             * Items
+             * @default []
+             */
+            items: components["schemas"]["TrendingItem"][];
+            /**
+             * Item Count
+             * @default 0
+             */
+            item_count: number;
+            /**
+             * Available Days
+             * @description 最近有快照的日期（倒序，最多 7 天）
+             */
+            available_days?: string[];
+            /**
+             * Source
+             * @default unavailable
+             * @enum {string}
+             */
+            source: "snapshot" | "unavailable";
+            /**
+             * Stale
+             * @description 快照不是今天的（当天尚未抓取或请求了历史日期）
+             * @default false
+             */
+            stale: boolean;
+            /**
+             * Note
+             * @description 口径说明或降级说明，前端原样展示
+             */
+            note?: string | null;
         };
         /**
          * UserPublic
@@ -4828,6 +5024,112 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RankingResponse"];
+                };
+            };
+            /** @description 业务错误（{code, message, detail}） */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 未登录 / 凭证无效或已过期 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 已登录但无权访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁（限流，响应头带 Retry-After） */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 上游依赖失败 */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_trending_rankings_api_v1_discover_rankings_trending_get: {
+        parameters: {
+            query?: {
+                /** @description all=全语言榜 | zh=中文社区榜 */
+                scope?: "all" | "zh";
+                /** @description 快照日期（UTC，YYYY-MM-DD）；缺省取最近一天 */
+                day?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrendingResponse"];
                 };
             };
             /** @description 业务错误（{code, message, detail}） */
@@ -10538,6 +10840,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    root__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceInfoResponse"];
                 };
             };
         };

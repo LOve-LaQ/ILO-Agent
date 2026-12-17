@@ -148,6 +148,15 @@ class Settings(BaseSettings):
     # 宁可展示一份 6 小时前的榜单，也比整页「暂无数据」有用
     ranking_stale_ttl_seconds: int = 21600
 
+    # GitHub Trending 官方日榜快照（/discover/rankings/trending）：
+    # 每天抓一次页面存库，读取只查本地表、零外部请求。默认 UTC 00:20 抓
+    # （换榜在 UTC 0 点附近，留 20 分钟缓冲），当天缺数据时每 retry 秒重试一次。
+    trending_enabled: bool = True
+    trending_cron_hour: int = 0
+    trending_cron_minute: int = 20
+    trending_retry_seconds: int = 1800
+    trending_shutdown_timeout_seconds: float = 5.0
+
     # 仓库搜索（/discover/search）
     # 配额是有硬上限的：GitHub Search API 未认证只有 10 次/分钟、认证 30 次/分钟
     # （比普通 API 的 60 次/小时还紧）。所以这里和榜单的策略不同 —— 榜单是「预置

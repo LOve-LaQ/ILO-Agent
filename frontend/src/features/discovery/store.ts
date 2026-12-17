@@ -1,6 +1,13 @@
 import { create } from 'zustand';
 
-import type { CardTab, HomeView, RankingWindow, SearchSort } from '../../shared/types/card';
+import type {
+  CardTab,
+  HomeView,
+  RankingSource,
+  RankingWindow,
+  SearchSort,
+  TrendingScope,
+} from '../../shared/types/card';
 
 export type TimeRange = 'day' | 'week' | 'month';
 
@@ -13,6 +20,18 @@ export const TIME_RANGES: ReadonlyArray<{ value: TimeRange; label: string }> = [
 export function timeRangeLabel(range: TimeRange): string {
   return TIME_RANGES.find((item) => item.value === range)?.label ?? range;
 }
+
+/** 榜单数据源：新星榜（Search API 实时查询） / 官方日榜（Trending 每日快照） */
+export const RANKING_SOURCES: ReadonlyArray<{ value: RankingSource; label: string }> = [
+  { value: 'rising', label: '新星榜' },
+  { value: 'trending', label: '官方日榜' },
+];
+
+/** 官方日榜的两个 scope：全语言榜 / 中文社区榜 */
+export const TRENDING_SCOPES: ReadonlyArray<{ value: TrendingScope; label: string }> = [
+  { value: 'all', label: '全语言' },
+  { value: 'zh', label: '中文社区' },
+];
 
 /** 榜单窗口只有两档：窗口数一多，缓存键与「口径」文案都会跟着膨胀 */
 export const RANKING_WINDOWS: ReadonlyArray<{ value: RankingWindow; label: string }> = [
@@ -52,6 +71,12 @@ function initialKeyword(): string {
   return (new URLSearchParams(window.location.search).get('q') ?? '').trim().slice(0, 64);
 }
 
+/** `/?view=ranking&source=trending` 直接落在官方日榜：演示 / 分享链接用 */
+function initialRankingSource(): RankingSource {
+  const source = new URLSearchParams(window.location.search).get('source');
+  return source === 'trending' ? 'trending' : 'rising';
+}
+
 interface DiscoveryState {
   /** 当前视图：仓库 / 文章 / 榜单 */
   activeView: HomeView;
@@ -67,6 +92,12 @@ interface DiscoveryState {
   rankingWindow: RankingWindow;
   /** 榜单语言筛选，'all' 为全部；可选值由后端响应下发，前端不维护列表 */
   rankingLanguage: string;
+  /** 榜单数据源：新星榜（实时）/ 官方日榜（每日快照） */
+  rankingSource: RankingSource;
+  /** 官方日榜 scope：全语言 / 中文社区 */
+  trendingScope: TrendingScope;
+  /** 官方日榜快照日期（YYYY-MM-DD）；null = 跟随最新一天 */
+  trendingDay: string | null;
   /** 搜索条件统一放 store：切到榜单再切回搜索时，用户不该丢掉刚输入的关键词 */
   searchKeyword: string;
   searchLanguage: string;
@@ -81,6 +112,10 @@ interface DiscoveryState {
   clearArticleSources: () => void;
   setRankingWindow: (window: RankingWindow) => void;
   setRankingLanguage: (language: string) => void;
+  setRankingSource: (source: RankingSource) => void;
+  /** 切 scope 时同时回到「最新一天」，避免拿着 A 榜的日期去查 B 榜 */
+  setTrendingScope: (scope: TrendingScope) => void;
+  setTrendingDay: (day: string | null) => void;
   setSearchKeyword: (keyword: string) => void;
   setSearchLanguage: (language: string) => void;
   setSearchMinStars: (minStars: number) => void;
@@ -94,6 +129,9 @@ export const useDiscoveryStore = create<DiscoveryState>((set) => ({
   articleSources: [],
   rankingWindow: 'week',
   rankingLanguage: 'all',
+  rankingSource: initialRankingSource(),
+  trendingScope: 'all',
+  trendingDay: null,
   searchKeyword: initialKeyword(),
   searchLanguage: 'all',
   searchMinStars: 0,
@@ -123,6 +161,19 @@ export const useDiscoveryStore = create<DiscoveryState>((set) => ({
     set((state) =>
       state.rankingLanguage === language ? state : { rankingLanguage: language },
     ),
+
+  setRankingSource: (source) =>
+    set((state) => (state.rankingSource === source ? state : { rankingSource: source })),
+
+  setTrendingScope: (scope) =>
+    set((state) =>
+      state.trendingScope === scope && state.trendingDay === null
+        ? state
+        : { trendingScope: scope, trendingDay: null },
+    ),
+
+  setTrendingDay: (day) =>
+    set((state) => (state.trendingDay === day ? state : { trendingDay: day })),
 
   setSearchKeyword: (keyword) =>
     set((state) => (state.searchKeyword === keyword ? state : { searchKeyword: keyword })),
