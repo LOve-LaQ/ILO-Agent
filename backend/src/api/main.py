@@ -72,11 +72,17 @@ class SPAStaticFiles(StaticFiles):
         if clean == "api" or clean.startswith("api/"):
             raise StarletteHTTPException(status_code=404)
         try:
-            return await super().get_response(path, scope)
+            response = await super().get_response(path, scope)
         except StarletteHTTPException as exc:
             if exc.status_code != 404 or Path(clean).suffix:
                 raise
-            return await super().get_response("index.html", scope)
+            response = await super().get_response("index.html", scope)
+        # HTML 入口一律禁止缓存：手机浏览器会把标签页挂后台保留数天，若缓存了旧
+        # index.html（引用旧 hash 的 JS），用户看到的就一直是部署前的旧代码，
+        # 新路由/新交互怎么改都「不生效」。带 hash 的静态资源照常走缓存。
+        if response.headers.get("content-type", "").startswith("text/html"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
 
 def _resolve_frontend_dist() -> Path | None:
