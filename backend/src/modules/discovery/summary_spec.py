@@ -25,6 +25,92 @@ MIN_SUMMARY_CJK_CHARS = 10
 # 截太长会让一批 20 条的 prompt 膨胀，也会稀释一句描述的权重。
 MAX_SUMMARY_README_CHARS = 1200
 
+# 摘要里出现这些模式，说明模型没有拿到/没有读懂素材，只写了免责声明。
+# 收集自实际库存卡片（2026-12 全量审计），用正则表达上下文（例如「未提供」只在
+# 后接信息/细节/描述等词时才判占位，避免把「未提供 API」这类正常问题描述误杀）。
+PLACEHOLDER_PATTERNS = (
+    r"无描述", r"没有描述", r"缺少描述", r"缺乏描述", r"描述为空", r"描述缺失",
+    r"仓库描述为空", r"描述信息缺失", r"仅标题", r"仅有标题", r"只有标题",
+    r"仅提供标题", r"仅给出标题", r"无实质", r"无可用", r"无具体", r"无详细",
+    r"无更多", r"无其他信息", r"无额外", r"无任何功能", r"无功能说明",
+    r"无技术细节", r"无有效信息", r"无法确认", r"无法确定", r"无法判断",
+    r"无法得知", r"无法获知", r"无法获取", r"无从得知", r"无法进一步",
+    r"未能确认", r"未明确", r"未具体", r"未详细", r"未提及", r"未提到",
+    r"未说明", r"未给出", r"未披露", r"未介绍", r"未描述",
+    r"未注明", r"未列出", r"未展示", r"未涵盖", r"未涉及",
+    r"未提供[^。；，]{0,10}(?:细节|描述|说明|信息|内容|功能|资料)",
+    r"未在素材", r"未在描述", r"未在标题", r"素材中未", r"素材未",
+    r"素材不足", r"素材仅", r"素材有限", r"输入素材", r"信息不足",
+    r"信息有限", r"细节不足", r"细节未", r"具体细节未", r"技术细节未",
+    r"功能细节未", r"具体功能未", r"具体内容未", r"具体更新未",
+    r"具体实施未", r"具体增强未", r"具体特性未", r"尚不明确",
+    r"待补充", r"暂无", r"仅凭标题", r"仅根据", r"根据标题", r"根据描述",
+    r"根据提供", r"根据上述", r"从标题看", r"从描述看", r"从名称看",
+    r"基于现有信息", r"仅从标题", r"根据现有",
+)
+_PLACEHOLDER_RE = re.compile("|".join(f"(?:{p})" for p in PLACEHOLDER_PATTERNS))
+
+
+def find_placeholder_terms(text: str) -> list[str]:
+    """返回文本命中的「素材不足免责声明」措辞列表（空列表 = 通过）"""
+    return _PLACEHOLDER_RE.findall(text or "")
+
+
+def looks_like_placeholder(text: str) -> bool:
+    """摘要/字段是否属于「无描述、无法确定」类占位文案"""
+    return bool(find_placeholder_terms(text))
+
+
+_OPEN_TO_CLOSE = {"（": "）", "(": ")", "「": "」", "“": "”", "《": "》", "【": "】"}
+_TRAILING_STOPWORDS = "的了是在与和及为就都而并或但很又将把其对向从以等"
+
+
+def _balance_tail(text: str) -> str:
+    """去掉未闭合括号之后的残句，并清理尾部悬空标点"""
+    stack: list[int] = []
+    for i, ch in enumerate(text):
+        if ch in _OPEN_TO_CLOSE:
+            stack.append(i)
+        elif ch in _OPEN_TO_CLOSE.values():
+            if stack and _OPEN_TO_CLOSE[text[stack[-1]]] == ch:
+                stack.pop()
+    if stack:
+        text = text[: stack[0]]
+    return text.rstrip("，,；;、：:（(「“《【-—/ ")
+
+
+def safe_truncate_summary(text: str, max_len: int = 90) -> str:
+    """把超长摘要安全截断到 max_len 内，避免断在英文单词/括号中间。
+
+    优先级：句号收尾 > 句内标点收尾 > 英文词边界/去悬空连接词后硬截。
+    """
+    intro = (text or "").strip()
+    if len(intro) <= max_len:
+        return intro
+
+    for end in ("。", "！", "？"):
+        idx = intro.rfind(end, 30, max_len)
+        if idx != -1:
+            return intro[: idx + 1]
+
+    for sep in ("；", "，", ",", "、", "：", ":"):
+        idx = intro.rfind(sep, 50, max_len)
+        if idx != -1:
+            head = _balance_tail(intro[:idx])
+            if head:
+                return head + "。"
+
+    head = intro[: max_len - 1]
+    # 避免把英文词从中间截断：最后一个字符与后一个字符都是 ASCII 字母数字时，回退到词首
+    if re.match(r"[A-Za-z0-9]", head[-1:] or "") and re.match(
+        r"[A-Za-z0-9]", intro[len(head) : len(head) + 1] or ""
+    ):
+        match = re.search(r"[A-Za-z0-9][A-Za-z0-9._/+\-]*$", head)
+        if match and match.start() > 0:
+            head = head[: match.start()]
+    head = _balance_tail(head).rstrip(_TRAILING_STOPWORDS)
+    return (head + "。") if head else intro[:max_len]
+
 
 def is_chinese_text(text, min_cjk: int = MIN_SUMMARY_CJK_CHARS) -> bool:
     """判断一段文案是否「以中文书写」。
@@ -117,6 +203,11 @@ def build_summary_prompt(items, kind: str = "repo") -> str:
             excerpt = _readme_excerpt_for_summary(r.get("raw_content") or "")
             if excerpt:
                 line += f" | README摘录: {excerpt}"
+        else:
+            # 文章一般没有结构化描述；抓到的正文摘录（修复脚本/后续采集可带入）是主要素材
+            excerpt = _readme_excerpt_for_summary(r.get("raw_content") or "")
+            if excerpt:
+                line += f" | 正文摘录: {excerpt}"
         lines.append(line)
 
     categories = "、".join(CATEGORIES)

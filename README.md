@@ -449,7 +449,7 @@ ilo-agent-demo/
 |---|---|
 | 记忆分层 | 对比 Mem0（外部服务、依赖网络）后自建：Redis 存短期会话与画像，Qdrant 存长期向量，保留接入 Mem0 的字段 |
 | LLM 抽象 | `create_llm()` 按环境变量探测 Provider（DeepSeek → OpenAI → 自定义），无 Key 优雅降级 |
-| 模型分工 | 交互讲解用 DeepSeek（快、便宜），批量中文摘要用通义千问；摘要不可用回退英文原文 |
+| 模型分工 | 交互讲解用 DeepSeek（快、便宜），批量中文摘要用通义千问；摘要非中文或未通过闸门即判失败重试 |
 | 向量降级 | 真实 Embedding 优先（多 Provider），仅在 API 不可用时用占位向量兜底，保证写库不中断 |
 | 契约单一 | 后端 `schemas/` 是唯一真相，前端类型从 OpenAPI 生成；手写类型等于制造第二个真相 |
 | 榜单口径 | 用 `stars_per_day` 而非累计星数，否则新项目永远上不了榜 |
@@ -479,14 +479,28 @@ ilo-agent-demo/
 
 ```bash
 cd backend
-python -m pytest                             # 615 项通过（另有 2 项 eval 质量门禁默认 deselect）
+python -m pytest                             # 742 项通过（另有 2 项 eval 质量门禁默认 deselect）
 python -m pytest tests/test_search.py -v     # 单模块
 python -m pytest -m eval                     # 只跑 eval 门禁（会真实调用 LLM，花钱）
 ```
 
 `pytest.ini` 里的 `addopts = -m "not eval"` 把 `evals/` 的 LLM-as-judge 评测挡在默认回归之外——它是质量门禁，不是单元测试，不该每次跑测试都产生账单。
 
-615 是本机 PostgreSQL 已起、Redis / Qdrant 已起时的数字；走真实库的几个文件（`test_auth.py`、`test_authz.py`、`test_admin_flags.py` 等）在 `DATABASE_URL` 不可用时整文件 `skipif`，数量会相应变少。
+卡片摘要质量用**全量规则审计**（不抽样，覆盖知识库全部卡片）：
+
+```bash
+# 容器内运行；报告写入 backend/logs/summary_audit.{json,md}
+docker exec -i ilo-agent-api python /app/audit_summaries.py
+docker exec -i ilo-agent-api python /app/audit_summaries.py --fail-on-error  # 有 error 时退出码 1
+
+# 按审计结果修复/补充：占位免责声明、过短、截断、缺失 one_liner 等
+docker exec -i ilo-agent-api python /app/fix_summaries.py --dry-run
+docker exec -i ilo-agent-api python /app/fix_summaries.py
+```
+
+判据在 `src/modules/discovery/summary_audit.py`（与修复验收共用一份）：error 级包括占位/免责声明、非中文、空摘要、信息量不足（汉字 + 英文术语计权）、截断；warning 级包括偏短、缺 one_liner、字段超长、同源重复摘要。`fix_summaries.py` 会先补抓缺失的 README / 文章正文摘录，写回前用同一套规则验收，无素材可依据时直接跳过而不会让模型凭标题编造。
+
+742 是本机 PostgreSQL 已起、Redis / Qdrant 已起时的数字；走真实库的几个文件（`test_auth.py`、`test_authz.py`、`test_admin_flags.py` 等）在 `DATABASE_URL` 不可用时整文件 `skipif`，数量会相应变少。
 
 37 个测试文件按关注点划分，不是按文件划分：
 

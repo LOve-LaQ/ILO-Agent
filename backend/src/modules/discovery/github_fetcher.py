@@ -689,21 +689,10 @@ def _apply_summary(item: Dict[str, Any], parsed: Dict[str, Any]):
 
     # summary：优先用 LLM 生成的完整中文简介（40~90 字），缺失时兼容拼接 one_liner + problem
     if intro:
-        # 兜底：模型偶尔超长时安全截断（按“句号 > 分号/逗号 > 词边界”逐级回退，避免断词断句）
-        if len(intro) > 90:
-            cut = intro.rfind("。", 40, 91)
-            if cut == -1:
-                for sep in ("；", "，", ",", "、"):
-                    cut = intro.rfind(sep, 60, 91)
-                    if cut != -1:
-                        cut += 1  # 保留分隔符后截断位置
-                        break
-            if cut != -1:
-                intro = intro[:cut].rstrip("，,；;、") + "。"
-            else:
-                # 极少数整段无标点：硬截后去掉可能残缺的尾字
-                hard = intro[:88].rstrip("，,；;、 \u201c\u201d\u2018\u2019\"'").rstrip("的了是在与和及为就都而并或但很又")
-                intro = hard if hard else intro[:88]
+        # 兜底：模型偶尔超长时安全截断，不在英文词/未闭合括号中间断开
+        from src.modules.discovery.summary_spec import safe_truncate_summary
+
+        intro = safe_truncate_summary(intro, max_len=90)
         item["summary"] = intro
     elif one_liner:
         item["summary"] = one_liner + (f"，{problem}" if problem else "")
