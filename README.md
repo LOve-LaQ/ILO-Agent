@@ -550,18 +550,20 @@ cpolar.exe http 8000        # https://xxxx.r3.cpolar.cn -> http://localhost:8000
 ### 容器（一条命令起整套）
 
 ```bash
-# 1) 应用配置：compose 通过 env_file 把它注入容器（DATABASE_URL 会被 compose 覆盖为容器地址）
+# 0) 配置模板：项目根 .env 给 compose 做变量插值；backend/.env 由 env_file 注入容器（缺文件 compose 直接拒绝启动）
+cp .env.compose.example .env
 cp backend/.env.example backend/.env   # 至少填 JWT_SECRET 与 LLM Key
 
-# 2) compose 变量插值：${POSTGRES_PASSWORD:?} 只读【项目根】.env，不读 backend/.env。
-#    干净 clone 没有根 .env，缺这一步会直接报 "POSTGRES_PASSWORD is missing"。
-printf 'POSTGRES_PASSWORD=<与 backend/.env 同一个强口令>\n' > .env
+# 1) 部署前自检：缺什么、去哪填、怎么生成，一次列全（退出码非 0 就别往下走）
+python check_deploy_env.py
 
+# 2) 根 .env 的 POSTGRES_PASSWORD 会被插值进 api 的 DATABASE_URL 与 postgres 服务；
+#    ${POSTGRES_PASSWORD:?} 只读【项目根】.env，不读 backend/.env。
 docker compose up -d --build
 # 打开 http://localhost:8000 —— 前端与 API 同源，对外只有这一个端口
 ```
 
-> 两个 `.env` 的分工：`backend/.env` 由 `env_file` 注入容器运行时环境；项目根 `.env` 只给 `docker compose` 做变量插值（`POSTGRES_PASSWORD`）。两边口令必须一致，否则 `postgres` 服务与 `api` 连不上同一个库。根 `.env` 被 `.gitignore` 忽略，不会提交。
+> 两个 `.env` 的分工：`backend/.env` 由 `env_file`（`required: true`）注入容器运行时环境；项目根 `.env` 只给 `docker compose` 做变量插值（`POSTGRES_PASSWORD`）。两边口令建议一致（不一致时 `check_deploy_env.py` 会给 WARN；容器部署以根 `.env` 为准）。根 `.env` 被 `.gitignore` 忽略，不会提交。
 
 镜像是两阶段构建：`node:22-alpine` 跑 `npm ci && npm run build`，`python:3.13-slim` 装后端依赖并托管上一步的 `dist/`。compose 编排四个服务：
 
@@ -576,7 +578,30 @@ docker compose up -d --build
 
 版本对齐：qdrant 钉 `v1.19.1`，与 `qdrant-client` 1.20 及数据段格式一致——早期写死的 `v1.15.4` 读不了 v1.19 写的 `InRamMmap` 段，启动直接 panic。Redis 只存 1h TTL 的会话缓存，若从旧卷（Redis 8 的 RDB v15）升级到 `redis:7-alpine` 报 `Can't handle RDB format version 15`，删掉 `redis_data` 卷重建即可，无持久数据可丢。
 
-⚠️ 生产上线前必须改三处：项目根 `.env` 与 `backend/.env` 里**同一个** `POSTGRES_PASSWORD` 强口令（`${POSTGRES_PASSWORD:?}` 是硬失败，没有开发默认值）、`JWT_SECRET`（至少 32 字节）、`COOKIE_SECURE=true`（HTTPS）。此外 compose 用 `env_file` 可选加载 `backend/.env` 带入真实 Key，该文件不存在也能以降级模式启动——但根 `.env` 的 `POSTGRES_PASSWORD` 不能省。
+⚠️ 生产上线前必须改三处：项目根 `.env` 与 `backend/.env` 里**同一个** `POSTGRES_PASSWORD` 强口令（`${POSTGRES_PASSWORD:?}` 是硬失败，没有开发默认值）、`JWT_SECRET`（至少 32 字节）、`COOKIE_SECURE=true`（HTTPS）。`backend/.env` 现在是必需文件（缺文件 compose 直接报错，不再拖到容器里 crash loop）；该文件存在但关键项没填时，`check_deploy_env.py` 会在启动前一次列全，应用的启动自检也会在生产形态 fail-closed 拒绝启动。
+
+**必需与可选配置清单**（细节见 `.env.compose.example` 与 `backend/.env.example` 注释；`check_deploy_env.py` 按此校验）：
+
+| 配置 | 所在文件 | 级别 | 缺失/错配后果 |
+|---|---|---|---|
+| `POSTGRES_PASSWORD` | 项目根 `.env` | 必需 | `docker compose` 直接拒绝启动（`${...:?}`） |
+| `backend/.env` 文件本身 | — | 必需 | compose `env_file` 报 `env file ... not found` |
+| `JWT_SECRET`（≥32 字节） | `backend/.env` | 生产必需 | 应用启动自检拒绝启动；开发降级告警 |
+| `IP_HASH_SECRET` | `backend/.env` | 生产必需 | 同上（会话来源无法追溯） |
+| `CAPTCHA_PROVIDER=vaptcha` + `VAPTCHA_VID/KEY` | `backend/.env` | 生产必需 | 同上；`docker-compose.demo.yml` 可显式关掉（只用于临时演示） |
+| `EMAIL_PROVIDER=smtp` + `SMTP_*` 四项 | `backend/.env` | 生产必需 | 同上（验证/重置邮件发不出去） |
+| `COOKIE_SECURE` 不为 `false` | `backend/.env` | 生产必需 | 同上 |
+| `FRONTEND_BASE_URL`（真实域名） | `backend/.env` | 生产必需 | 同上（邮件链接会打回 `127.0.0.1`） |
+| `DEEPSEEK_API_KEY` 或 `OPENAI_API_KEY` | `backend/.env` | 可选 | 服务能起，摘要/对话/解读全部降级 |
+| `ALIYUN_API_KEY`（embedding） | `backend/.env` | 可选 | 向量检索降级（占位向量兜底） |
+| `GITHUB_TOKEN` | `backend/.env` | 可选 | 采集走未认证配额（60 次/小时，易打穿） |
+| `ILO_HTTP_PROXY` | 项目根 `.env` | 可选 | 仅 `docker-compose.demo.yml` 覆盖时用：容器出网代理端口 |
+
+**当前部署形态与已知边界**（面试/评审常问，先说清取舍）：
+
+- **单进程单副本**：`uvicorn` 单 worker。后台采集任务的进度表 `task_runner._TASKS` 在进程内存，重启丢中间进度；**终态不丢**——`collection_batches` 表是真相源，启动时 `recover_orphan_batches()` 把超时的 `running` 批次标为 `failed`，前端轮询回退读批次表。多 worker / 多副本前必须先做：任务进度写 Redis（或换外部队列）+ 定时/清理调度已是 Redis 日锁（可多副本）。幂等锁已在 Redis 上（跨进程）。
+- **健康语义分工**：Compose 的 `healthcheck` 只看 `/health` 是否 200（「进程能服务」），**故意不把 degraded 当不健康**，避免依赖短暂抖动触发容器重启；依赖级故障体现在响应体 `status: degraded` 与 `checks`。外部监控必须读响应体——已由宿主机 `health_alert.py` 承担（任务计划 `ILO-Health-Alert` 每 5 分钟探测，异常/恢复发邮件到运维邮箱，日志 `backend/logs/health_alert.log`）。
+- **数据保护**：当前未启用自动异机备份（明确取舍）。Redis 空库即可重建；Qdrant 数据可由 PostgreSQL `collection_records` 的 `raw_content` / `card_payload` 重新分块并 embedding 重建（`backfill_card_chunks.py` 等脚本）。只有 PostgreSQL 是不可重建的真相源。
 
 > 构建环境提示：若 Docker daemon 配了失效的代理，`docker compose build` 会在拉基础镜像阶段失败（报 `app settings HTTPS proxy ... refused`）。此时需要在 Docker Desktop 设置里修正代理或配置国内镜像源——这是本机环境问题，与镜像本身无关。
 
