@@ -110,6 +110,10 @@ services:
       POSTGRES_DB: ilo_agent
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    ports:
+      # 只绑回环，给本机开发工具（translate_readmes.py 等）连容器里的库用；
+      # 宿主 5432 已被本机 PostgreSQL 占用，所以换 55432，公网不可见
+      - "127.0.0.1:55432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ilo -d ilo_agent"]
       interval: 10s

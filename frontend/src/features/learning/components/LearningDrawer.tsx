@@ -66,6 +66,8 @@ export function LearningDrawer() {
     digestPending,
     readView,
     setReadView,
+    contentLang,
+    setContentLang,
     topic,
     explanation,
     messages,
@@ -130,6 +132,14 @@ export function LearningDrawer() {
   const openText = isRepo ? '打开仓库 ↗' : '打开原文 ↗';
   // 有正文才谈得上「看原文」；只有简介时点回去看到的是同一段话，这个入口是空转的
   const hasOriginalText = Boolean(content?.content);
+  /*
+   * 逐段中文译文：与 content（英文原文）分开字段返回，只在译文指纹与当前原文一致时才有值。
+   * 有译文时默认显示中文、可切回英文原文；没有译文（原本中文 / 未翻译 / 译文已过期）时
+   * 只能读原文，不显示语言切换，避免切过去看到一个空视图。
+   */
+  const hasZhText = Boolean(content?.content_zh);
+  const showingZh = hasZhText && contentLang === 'zh';
+  const translation = content?.translation;
   const readmeLinkBase = isRepo
     ? githubReadmeLinkBase(sourceUrl, content?.meta?.path ?? undefined)
     : undefined;
@@ -157,10 +167,12 @@ export function LearningDrawer() {
                   ? isRepo
                     ? 'AI 中文导读 · 依据 README 生成，仅供参考'
                     : 'AI 中文导读 · 依据采集正文生成，仅供参考'
-                  : // 文章卡片没有原文快照，落在这里读的是采集时留下的简介，别写成「原文快照」
-                    isRepo
-                    ? '原文快照 · 先读一读，有疑问再提问'
-                    : '采集简介 · 先读一读，有疑问再提问'
+                  : showingZh
+                    ? '中文译文 · 逐段翻译，可切换英文原文'
+                    : // 文章卡片没有原文快照，落在这里读的是采集时留下的简介，别写成「原文快照」
+                      isRepo
+                      ? '原文快照 · 先读一读，有疑问再提问'
+                      : '采集简介 · 先读一读，有疑问再提问'
               ) : (
                 <>
                   会话 <span>{sessionId || '…'}</span> · DeepSeek 驱动
@@ -209,12 +221,32 @@ export function LearningDrawer() {
                   )
                 ) : (
                   <>
-                    <span>原文快照</span>
+                    <span>{showingZh ? '中文译文 · 逐段翻译' : '原文快照'}</span>
                     {content.meta?.path ? <code>{content.meta.path}</code> : null}
                     {content.meta?.lang === 'zh' ? <code>中文</code> : null}
                     {content.meta?.sha ? <code>{content.meta.sha.slice(0, 7)}</code> : null}
                     {content.meta?.fetched_at ? (
                       <span>{content.meta.fetched_at.slice(0, 10)}</span>
+                    ) : null}
+                    {hasZhText ? (
+                      <span className={styles.langSwitch} role="group" aria-label="显示语言">
+                        <button
+                          type="button"
+                          className={showingZh ? styles.langBtnActive : styles.langBtn}
+                          aria-pressed={showingZh}
+                          onClick={() => setContentLang('zh')}
+                        >
+                          中文
+                        </button>
+                        <button
+                          type="button"
+                          className={showingZh ? styles.langBtn : styles.langBtnActive}
+                          aria-pressed={!showingZh}
+                          onClick={() => setContentLang('en')}
+                        >
+                          English
+                        </button>
+                      </span>
                     ) : null}
                   </>
                 )}
@@ -255,11 +287,23 @@ export function LearningDrawer() {
                 <>
                   {/* 原文来自外部仓库且不受我们控制，故不允许加载远程图片 */}
                   <MarkdownBody
-                    content={content.content}
+                    content={showingZh ? (content.content_zh ?? '') : content.content}
                     allowImages={false}
                     linkBase={readmeLinkBase}
                   />
-                  {content.truncated ? (
+                  {showingZh ? (
+                    <p className={styles.readNote}>
+                      {translation?.stopped_at === 'appendix'
+                        ? '译文覆盖正文与标题；附录、贡献名单与许可证不翻译，需要请切换到英文原文。'
+                        : translation?.stopped_at === 'budget'
+                          ? '译文覆盖正文前段（超出预算的部分未翻译），需要完整内容请切换到英文原文。'
+                          : '以上为逐段中文译文，机器翻译仅供快速阅读，细节以英文原文为准。'}
+                      {translation?.translated_at ? (
+                        <> · 译文生成于 {translation.translated_at.slice(0, 10)}</>
+                      ) : null}
+                    </p>
+                  ) : null}
+                  {!showingZh && content.truncated ? (
                     <p className={styles.readNote}>
                       原文过长，已截断展示。
                       {sourceUrl ? (

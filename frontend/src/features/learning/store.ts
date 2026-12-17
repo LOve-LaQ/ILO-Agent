@@ -5,8 +5,11 @@ import type { CardContentResponse, CardDigestResponse, TechCard } from '../../sh
 
 export type LearningState = 'idle' | 'loading' | 'reading' | 'explanation' | 'chatting';
 
-/** 阅读态内的视图：读英文原文，还是读 AI 生成的中文导读 */
+/** 阅读态内的视图：读原文/译文，还是读 AI 生成的中文导读 */
 export type ReadingView = 'original' | 'digest';
+
+/** 原文视图里的显示语言：逐段中文译文 或 英文原文（原文是中文 README 时恒为 zh） */
+export type ContentLang = 'zh' | 'en';
 
 export interface ChatMessage {
   role: 'user' | 'assistant';
@@ -40,6 +43,8 @@ interface LearningStoreState {
   digestPending: boolean;
   /** reading 态当前展示的是原文还是中文导读 */
   readView: ReadingView;
+  /** 原文视图里显示中文译文还是英文原文（无译文时只能是 en） */
+  contentLang: ContentLang;
   /**
    * 会话主题。
    *
@@ -62,6 +67,7 @@ interface LearningStoreState {
   setDigest: (digest: CardDigestResponse | null) => void;
   setDigestPending: (pending: boolean) => void;
   setReadView: (view: ReadingView) => void;
+  setContentLang: (lang: ContentLang) => void;
   setTopic: (topic: string) => void;
   setExplanation: (explanation: string) => void;
   setMessages: (messages: ChatMessage[]) => void;
@@ -80,6 +86,7 @@ const INITIAL_STATE = {
   digest: null,
   digestPending: false,
   readView: 'original' as ReadingView,
+  contentLang: 'zh' as ContentLang,
   topic: '',
   explanation: '',
   messages: [] as ChatMessage[],
@@ -99,6 +106,7 @@ export const useLearningStore = create<LearningStoreState>((set) => ({
   setDigest: (digest) => set({ digest }),
   setDigestPending: (digestPending) => set({ digestPending }),
   setReadView: (readView) => set({ readView }),
+  setContentLang: (contentLang) => set({ contentLang }),
   setTopic: (topic) => set({ topic }),
   setExplanation: (explanation) => set({ explanation }),
   setMessages: (messages) => set({ messages }),

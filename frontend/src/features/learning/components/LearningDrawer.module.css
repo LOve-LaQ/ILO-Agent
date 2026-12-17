@@ -199,6 +199,33 @@
   color: var(--danger);
 }
 
+/* 中文译文 / 英文原文 分段切换：只在有逐段译文时出现 */
+.langSwitch {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.langBtn,
+.langBtnActive {
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  padding: 4px 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.langBtnActive {
+  background: var(--brand);
+  color: #fff;
+  font-weight: 600;
+}
+
 .readBody {
   flex: 1;
   overflow-y: auto;

@@ -1447,23 +1447,6 @@ export interface paths {
         patch: operations["update_card_api_v1_admin_cards__item_id__patch"];
         trace?: never;
     };
-    "/": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Root */
-        get: operations["root__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/health": {
         parameters: {
             query?: never;
@@ -2028,6 +2011,10 @@ export interface components {
          *     - snapshot：本地已有快照，直接渲染 content
          *     - on_demand：本次实时补抓并已回写，后续请求会变成 snapshot
          *     - unavailable：抓不到原文（非 GitHub 仓库 / 无 README / 网络失败），退回 fallback_description
+         *
+         *     `content` 始终是原文（raw_content 从未被替换）；`content_zh` 是逐段中文译文，
+         *     有且仅在译文存在且指纹与当前原文一致时返回。两者在库里分表存放，来源与状态见
+         *     `translation`，与 `/digest` 的「AI 中文导读」是两回事。
          */
         CardContentResponse: {
             /** Card Id */
@@ -2041,6 +2028,13 @@ export interface components {
              * @description 仓库 README 原文（Markdown），超出上限会被截断
              */
             content?: string | null;
+            /**
+             * Content Zh
+             * @description 逐段中文译文（Markdown）；无译文或译文已过期时为 null
+             */
+            content_zh?: string | null;
+            /** @description 逐段译文的来源与状态；与 AI 中文导读分开标识 */
+            translation?: components["schemas"]["CardTranslationMeta"] | null;
             /**
              * Truncated
              * @default false
@@ -2125,6 +2119,82 @@ export interface components {
              * @description 数据来源：knowledge_base | github | sample
              */
             source: string;
+        };
+        /**
+         * CardTranslationMeta
+         * @description 逐段中文译文的来源与状态（与「AI 中文导读」严格分开）
+         *
+         *     译文由助手逐段翻译后离线写入 `readme_translations`，不调用翻译 API，也不改写
+         *     `raw_content`。`is_fresh` 为 False 表示原文已更新、译文还停留在旧版本，此时
+         *     `content_zh` 一律为 null —— 宁可只给英文原文，也不能把旧译文配新原文。
+         */
+        CardTranslationMeta: {
+            /**
+             * Engine
+             * @description 译文来源，如 workbuddy-assistant
+             */
+            engine?: string | null;
+            /**
+             * Mode
+             * @description 翻译范围，如 body_headings（正文+标题）
+             */
+            mode?: string | null;
+            /**
+             * Status
+             * @description 入库状态，如 done
+             */
+            status?: string | null;
+            /**
+             * Translated At
+             * @description 翻译写入时间（ISO 8601）
+             */
+            translated_at?: string | null;
+            /**
+             * Source Fingerprint
+             * @description 翻译所依据的原文指纹（git blob sha，兜底为内容摘要）
+             */
+            source_fingerprint?: string | null;
+            /**
+             * Source Chars
+             * @description 原文总字符数
+             */
+            source_chars?: number | null;
+            /**
+             * Translated Source Chars
+             * @description 被覆盖翻译的原文正文字符数
+             */
+            translated_source_chars?: number | null;
+            /**
+             * Zh Chars
+             * @description 译文总字符数
+             */
+            zh_chars?: number | null;
+            /**
+             * Units Total
+             * @description 待译单元总数
+             */
+            units_total?: number | null;
+            /**
+             * Units Translated
+             * @description 已译单元数
+             */
+            units_translated?: number | null;
+            /**
+             * Stopped At
+             * @description 停止条件：budget=正文预算上限，appendix=命中附录类标题（附录不翻）
+             */
+            stopped_at?: ("budget" | "appendix") | null;
+            /**
+             * Appendix Skipped
+             * @description 因属附录/许可/贡献名单而未翻译的标题
+             */
+            appendix_skipped?: string[];
+            /**
+             * Is Fresh
+             * @description 译文的原文指纹是否与当前原文快照一致；不一致时不返回 content_zh
+             * @default false
+             */
+            is_fresh: boolean;
         };
         /**
          * ChatMessage
@@ -3654,37 +3724,6 @@ export interface components {
              * @description 口径说明或降级说明，前端原样展示
              */
             note?: string | null;
-        };
-        /**
-         * ServiceInfoResponse
-         * @description GET / 服务自述
-         */
-        ServiceInfoResponse: {
-            /**
-             * Service
-             * @description 服务名
-             */
-            service: string;
-            /**
-             * Version
-             * @description 版本号
-             */
-            version: string;
-            /**
-             * Status
-             * @description 运行状态
-             */
-            status: string;
-            /**
-             * Docs
-             * @description Swagger 文档路径
-             */
-            docs: string;
-            /**
-             * Health
-             * @description 健康检查路径
-             */
-            health: string;
         };
         /**
          * SessionContext
@@ -10840,26 +10879,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    root__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ServiceInfoResponse"];
                 };
             };
         };

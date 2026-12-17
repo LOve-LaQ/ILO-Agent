@@ -50,6 +50,8 @@ export function useLearningSession() {
   const digestPending = useLearningStore((s) => s.digestPending);
   const readView = useLearningStore((s) => s.readView);
   const setReadView = useLearningStore((s) => s.setReadView);
+  const contentLang = useLearningStore((s) => s.contentLang);
+  const setContentLang = useLearningStore((s) => s.setContentLang);
   const topic = useLearningStore((s) => s.topic);
   const explanation = useLearningStore((s) => s.explanation);
   const messages = useLearningStore((s) => s.messages);
@@ -80,6 +82,8 @@ export function useLearningSession() {
     store.setDigest(null);
     store.setDigestPending(false);
     store.setReadView('original');
+    // 默认中文：后端有逐段译文（content_zh）就优先中文，没有则退回英文原文
+    store.setContentLang('zh');
     store.setExplanation('');
     store.setMessages([]);
     store.setPending(false);
@@ -90,6 +94,8 @@ export function useLearningSession() {
       // 请求回来时用户可能已关掉抽屉或去读别的卡片了，别覆盖人家正在看的内容
       if (useLearningStore.getState().card?.id !== item.id) return;
       useLearningStore.getState().setContent(content);
+      // 有译文才默认中文；没有译文（或译文已过期）时不能停在空白的中文视图
+      useLearningStore.getState().setContentLang(content.content_zh ? 'zh' : 'en');
     } catch (error) {
       // 原文拿不到不阻断流程：阅读页会降级展示卡片简介，「直接提问」依然可用
       console.warn('读取原文失败:', error);
@@ -295,6 +301,8 @@ export function useLearningSession() {
     digestPending,
     readView,
     setReadView,
+    contentLang,
+    setContentLang,
     topic,
     explanation,
     messages,

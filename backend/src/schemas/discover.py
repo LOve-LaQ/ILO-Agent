@@ -269,6 +269,37 @@ class CardContentMeta(BaseModel):
     fetched_at: Optional[str] = Field(None, description="获取时间（ISO 8601）")
 
 
+class CardTranslationMeta(BaseModel):
+    """逐段中文译文的来源与状态（与「AI 中文导读」严格分开）
+
+    译文由助手逐段翻译后离线写入 `readme_translations`，不调用翻译 API，也不改写
+    `raw_content`。`is_fresh` 为 False 表示原文已更新、译文还停留在旧版本，此时
+    `content_zh` 一律为 null —— 宁可只给英文原文，也不能把旧译文配新原文。
+    """
+
+    engine: Optional[str] = Field(None, description="译文来源，如 workbuddy-assistant")
+    mode: Optional[str] = Field(None, description="翻译范围，如 body_headings（正文+标题）")
+    status: Optional[str] = Field(None, description="入库状态，如 done")
+    translated_at: Optional[str] = Field(None, description="翻译写入时间（ISO 8601）")
+    source_fingerprint: Optional[str] = Field(
+        None, description="翻译所依据的原文指纹（git blob sha，兜底为内容摘要）"
+    )
+    source_chars: Optional[int] = Field(None, description="原文总字符数")
+    translated_source_chars: Optional[int] = Field(None, description="被覆盖翻译的原文正文字符数")
+    zh_chars: Optional[int] = Field(None, description="译文总字符数")
+    units_total: Optional[int] = Field(None, description="待译单元总数")
+    units_translated: Optional[int] = Field(None, description="已译单元数")
+    stopped_at: Optional[Literal["budget", "appendix"]] = Field(
+        None, description="停止条件：budget=正文预算上限，appendix=命中附录类标题（附录不翻）"
+    )
+    appendix_skipped: List[str] = Field(
+        default_factory=list, description="因属附录/许可/贡献名单而未翻译的标题"
+    )
+    is_fresh: bool = Field(
+        False, description="译文的原文指纹是否与当前原文快照一致；不一致时不返回 content_zh"
+    )
+
+
 class CardContentResponse(BaseModel):
     """GET /discover/cards/{card_id}/content 响应（匿名可读）
 
@@ -276,6 +307,10 @@ class CardContentResponse(BaseModel):
     - snapshot：本地已有快照，直接渲染 content
     - on_demand：本次实时补抓并已回写，后续请求会变成 snapshot
     - unavailable：抓不到原文（非 GitHub 仓库 / 无 README / 网络失败），退回 fallback_description
+
+    `content` 始终是原文（raw_content 从未被替换）；`content_zh` 是逐段中文译文，
+    有且仅在译文存在且指纹与当前原文一致时返回。两者在库里分表存放，来源与状态见
+    `translation`，与 `/digest` 的「AI 中文导读」是两回事。
     """
 
     card_id: str
@@ -283,6 +318,12 @@ class CardContentResponse(BaseModel):
     source_platform: Optional[str] = None
     content: Optional[str] = Field(
         None, description="仓库 README 原文（Markdown），超出上限会被截断"
+    )
+    content_zh: Optional[str] = Field(
+        None, description="逐段中文译文（Markdown）；无译文或译文已过期时为 null"
+    )
+    translation: Optional[CardTranslationMeta] = Field(
+        None, description="逐段译文的来源与状态；与 AI 中文导读分开标识"
     )
     truncated: bool = False
     meta: Optional[CardContentMeta] = None

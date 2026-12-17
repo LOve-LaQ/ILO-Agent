@@ -12,6 +12,7 @@ from src.models.llm_usage import LlmUsage
 from src.models.notification import EmailOutbox
 from src.models.password_reset import PasswordResetToken
 from src.models.session import UserSession
+from src.models.translation import ReadmeTranslation
 from src.models.trending import TrendingSnapshot
 from src.models.user import User
 
@@ -40,4 +41,6 @@ __all__ = [
     "ConsentRecord",
     # GitHub Trending 官方日榜快照
     "TrendingSnapshot",
+    # README 逐段中文译文（与 AI 中文导读分开存放）
+    "ReadmeTranslation",
 ]

@@ -588,6 +588,9 @@ def _content_payload(record: Optional[CollectionRecord], item_id: str) -> Dict[s
         "source_platform": record.source_platform if record is not None else None,
         "fallback_description": record.raw_description if record is not None else None,
         "content": record.raw_content if record is not None else None,
+        # 逐段中文译文与原文分开返回；默认空，由调用方按指纹是否一致填入
+        "content_zh": None,
+        "translation": None,
         "truncated": bool(meta.get("truncated")),
         "meta": meta or None,
         "origin": "unavailable",
@@ -614,6 +617,48 @@ def _write_content_snapshot(
             session.commit()
     except Exception as e:  # noqa: BLE001 - 回写失败不影响本次返回
         logger.warning(f"[WARN] 回写原文快照失败: {item_id} - {e}")
+
+
+def _translation_payload(item_id: str, content: str, meta: Dict[str, Any]) -> Dict[str, Any]:
+    """取逐段中文译文（readme_translations），返回 content_zh + translation 元信息。
+
+    - 单独成表、单独查询：raw_content 永不改写，译文与「AI 中文导读」是两个来源
+    - 只有指纹与当前原文一致（is_fresh）时才返回 content_zh：原文更新后旧译文宁可不用，
+      也不能让用户对着新原文读旧译文
+    - 读取失败一律吞掉：译文是增强，不该让读原文这条主链路报错
+    """
+    empty: Dict[str, Any] = {"content_zh": None, "translation": None}
+    if not is_database_configured():
+        return empty
+    try:
+        from src.models.translation import ReadmeTranslation
+
+        with get_session_factory()() as session:
+            tr = session.get(ReadmeTranslation, item_id)
+            if tr is None:
+                return empty
+            fp = _content_fingerprint(meta, content)
+            fresh = tr.status == "done" and tr.source_fingerprint == fp
+            tr_meta = tr.meta or {}
+            translation = {
+                "engine": tr.engine,
+                "mode": tr.mode,
+                "status": tr.status,
+                "translated_at": tr.translated_at.isoformat() if tr.translated_at else None,
+                "source_fingerprint": tr.source_fingerprint,
+                "source_chars": tr.source_chars,
+                "translated_source_chars": tr.translated_source_chars,
+                "zh_chars": tr.zh_chars,
+                "units_total": tr_meta.get("units_total"),
+                "units_translated": tr_meta.get("units_translated"),
+                "stopped_at": tr_meta.get("stopped_at"),
+                "appendix_skipped": tr_meta.get("appendix_skipped") or [],
+                "is_fresh": fresh,
+            }
+            return {"content_zh": tr.content_zh if fresh else None, "translation": translation}
+    except Exception as e:  # noqa: BLE001 - 译文读取失败不影响读原文
+        logger.warning(f"[WARN] 读取逐段译文失败: {item_id} - {e}")
+        return empty
 
 
 async def get_or_fetch_card_content(item_id: str) -> Dict[str, Any]:
@@ -644,7 +689,8 @@ async def get_or_fetch_card_content(item_id: str) -> Dict[str, Any]:
     if record is None:
         return payload
     if record.raw_content:
-        return {**payload, "origin": "snapshot"}
+        tr = _translation_payload(item_id, record.raw_content, record.content_meta or {})
+        return {**payload, **tr, "origin": "snapshot"}
 
     full_name = repo_full_name(record.source_url)
     if not full_name:
@@ -655,9 +701,11 @@ async def get_or_fetch_card_content(item_id: str) -> Dict[str, Any]:
         return payload
 
     _write_content_snapshot(item_id, fetched["content"], fetched["meta"])
+    tr = _translation_payload(item_id, fetched["content"], fetched["meta"] or {})
     return {
         **payload,
         "content": fetched["content"],
+        **tr,
         "meta": fetched["meta"],
         "truncated": bool(fetched["meta"].get("truncated")),
         "origin": "on_demand",

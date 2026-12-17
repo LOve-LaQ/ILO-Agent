@@ -77,6 +77,9 @@ export type CardContentResponse = components['schemas']['CardContentResponse'];
 /** 原文快照的版本信息（path / sha / 截断标记等） */
 export type CardContentMeta = components['schemas']['CardContentMeta'];
 
+/** 逐段中文译文的来源与状态（与 AI 中文导读分开标识） */
+export type CardTranslationMeta = components['schemas']['CardTranslationMeta'];
+
 /** GET /discover/cards/{card_id}/digest 的响应：README 的中文导读（需登录） */
 export type CardDigestResponse = components['schemas']['CardDigestResponse'];
 
