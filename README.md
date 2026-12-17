@@ -611,7 +611,7 @@ docker compose up -d --build
 | `GITHUB_TOKEN` | `backend/.env` | 可选 | 采集走未认证配额（60 次/小时，易打穿） |
 | `ILO_HTTP_PROXY` | 项目根 `.env` | 可选 | 仅 `docker-compose.demo.yml` 覆盖时用：容器出网代理端口 |
 
-**当前部署形态与已知边界**（面试/评审常问，先说清取舍）：
+**当前部署形态与已知边界**（运维与评审关注点）：
 
 - **单进程单副本**：`uvicorn` 单 worker。后台采集任务的进度表 `task_runner._TASKS` 在进程内存，重启丢中间进度；**终态不丢**——`collection_batches` 表是真相源，启动时 `recover_orphan_batches()` 把超时的 `running` 批次标为 `failed`，前端轮询回退读批次表。多 worker / 多副本前必须先做：任务进度写 Redis（或换外部队列）+ 定时/清理调度已是 Redis 日锁（可多副本）。幂等锁已在 Redis 上（跨进程）。
 - **健康语义分工**：Compose 的 `healthcheck` 只看 `/health` 是否 200（「进程能服务」），**故意不把 degraded 当不健康**，避免依赖短暂抖动触发容器重启；依赖级故障体现在响应体 `status: degraded` 与 `checks`。外部监控必须读响应体——已由宿主机 `health_alert.py` 承担（任务计划 `ILO-Health-Alert` 每 5 分钟探测，异常/恢复发邮件到运维邮箱，日志 `backend/logs/health_alert.log`）。

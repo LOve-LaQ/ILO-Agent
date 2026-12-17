@@ -72,8 +72,8 @@ _local_backup/
 /demo_script.md
 /frontend/README.md
 
-# 个人求职材料（公开仓库不得包含）
-/docs/interview/
+# 个人求职/培训材料（公开仓库不得包含）
+/docs/career/
 /docs/*.docx
 /docs/简历改写-*.md
 /docs/技术选型与困难故事.md
