@@ -1,5 +1,12 @@
-import { useState } from 'react';
-import { Navigate, createBrowserRouter, useNavigate } from 'react-router-dom';
+import { useEffect } from 'react';
+import {
+  Navigate,
+  Outlet,
+  createBrowserRouter,
+  useLocation,
+  useNavigate,
+  useParams,
+} from 'react-router-dom';
 
 import { RouteError } from './components/ui/RouteFallback';
 import { AccountDeletePage } from './features/auth/components/AccountDeletePage';
@@ -21,6 +28,7 @@ import { LearningDrawer } from './features/learning/components/LearningDrawer';
 import { useLearningSession } from './features/learning/hooks/useLearningSession';
 import { OnboardingPage } from './features/onboarding/OnboardingPage';
 import { queryClient } from './shared/api/queryClient';
+import type { TechCard } from './shared/types/card';
 
 /**
  * 路由表 —— 同时也是**组合层**。
@@ -37,26 +45,18 @@ import { queryClient } from './shared/api/queryClient';
  *   只返回 current_user 自己的数据），这里只负责别让用户点进去才吃 401
  */
 function LibraryRoute() {
-  // 学习抽屉是 learning feature 的东西，「我的」页不该知道它存在 ——
-  // 组合层负责把 startLearning 接进 LibraryPage 的插槽。
-  const { startLearning } = useLearningSession();
-  // 抽屉只在用户主动点「继续学习」后才挂载。
-  //
-  // 不能无条件挂载：抽屉挂载时会尝试恢复上次未完成的会话（restore），成功就自己展开，
-  // 而它带一层覆盖整页的半透明遮罩 —— 用户一进「我的」就被压住，连 tab 都点不动。
-  // 恢复会话是发现页的事：那边挂载抽屉是必须的，这里不是。
-  const [drawerNeeded, setDrawerNeeded] = useState(false);
+  // 学习页是独立路由（见 LearningRoute）：「我的」页只负责把点击转成导航，
+  // 不关心学习抽屉怎么实现。
+  const navigate = useNavigate();
 
   return (
     <RequireAuth>
       <LibraryPage
         accountSlot={<AccountMenu />}
         onStartLearning={(card) => {
-          setDrawerNeeded(true);
-          void startLearning(card);
+          navigate(`/cards/${encodeURIComponent(card.id)}`, { state: { card } });
         }}
       />
-      {drawerNeeded && <LearningDrawer />}
     </RequireAuth>
   );
 }
@@ -83,13 +83,17 @@ function AdminRoute() {
 }
 
 /**
- * 发现页路由：登录态与角色同样由组合层判断后注入。
+ * 发现页布局路由：`/` 与 `/cards/:cardId` 共用同一个组件实例。
  *
- * 为什么不能直接写 `<DiscoveryPage accountSlot={<AccountMenu />} />`：`isAdmin` 要
- * 跟着 auth store 变化（登录/退出/角色调整后立刻生效），静态元素写不出这个响应性。
- * 与 AdminRoute 同一条纪律：discovery 不 import auth，组合层负责传值。
+ * 【为什么学习页要做成子路由而不是纯弹窗】
+ * 1. 手机返回键遵循浏览器历史：/cards/x → 返回 → /，不会直接退出站点；
+ * 2. 父布局保持挂载，返回首页时卡片流不重挂载、滚动位置还在；
+ * 3. 刷新或分享 `/cards/x` 也能直接打开同一张卡（LearningRoute 按 id 回查）。
+ *
+ * 抽屉（LearningDrawer）常驻在布局里，才能保留「刷新后自动恢复未完成会话」的行为；
+ * 路由型抽屉打开时由子路由 LearningRoute 驱动，关闭时由它清理。
  */
-function DiscoveryRoute() {
+function DiscoveryLayout() {
   const user = useAuthStore((state) => state.user);
 
   // 新用户（未完成 / 未跳过兴趣引导）先带去选方向：否则首页只能给随机流。
@@ -99,13 +103,42 @@ function DiscoveryRoute() {
   }
 
   return (
-    <DiscoveryPage
-      accountSlot={<AccountMenu />}
-      isAdmin={user?.role === 'admin'}
-      isAuthenticated={Boolean(user)}
-      interestTopics={user?.interest_topics ?? []}
-    />
+    <>
+      <DiscoveryPage
+        accountSlot={<AccountMenu />}
+        isAdmin={user?.role === 'admin'}
+        isAuthenticated={Boolean(user)}
+        interestTopics={user?.interest_topics ?? []}
+      />
+      <Outlet />
+      <LearningDrawer />
+    </>
   );
+}
+
+/**
+ * 学习页路由 `/cards/:cardId`：把 URL 里的卡片 id 装载进学习抽屉。
+ *
+ * 点击列表卡片时导航 state 里带着完整卡片对象（省一次请求）；刷新 / 直接打开
+ * 分享链接时 state 为空，交给 openCardById 回查 `/discover/cards/{id}`。
+ * 离开路由（返回键 / 关闭按钮）时关闭抽屉状态，保持「路由即开关」。
+ */
+function LearningRoute() {
+  const { cardId = '' } = useParams();
+  const location = useLocation();
+  const { openCardById, close } = useLearningSession();
+  const cardFromState = (location.state as { card?: TechCard } | null)?.card ?? null;
+
+  useEffect(() => {
+    void openCardById(cardId, cardFromState);
+    return () => {
+      close();
+    };
+    // cardFromState 只作为本次装载的初始值，不应因引用变化重置正在读的内容
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cardId, openCardById, close]);
+
+  return null;
 }
 
 /**
@@ -162,7 +195,15 @@ export const router = createBrowserRouter([
     // 给开发者看的 "Hey developer 👋" 提示直接渲染给用户。
     errorElement: <RouteError />,
     children: [
-      { path: '/', element: <DiscoveryRoute /> },
+      {
+        path: '/',
+        element: <DiscoveryLayout />,
+        children: [
+          { index: true },
+          // 学习页：独立 URL，手机返回键回到首页；刷新/分享也能打开同一张卡
+          { path: 'cards/:cardId', element: <LearningRoute /> },
+        ],
+      },
       { path: '/library', element: <LibraryRoute /> },
       { path: '/admin', element: <AdminRoute /> },
       { path: '/login', element: <LoginPage /> },

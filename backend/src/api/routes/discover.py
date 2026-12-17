@@ -36,6 +36,7 @@ from src.core.rate_limit import (
     rate_limit,
 )
 from src.core.redis_client import get_redis as get_shared_redis
+from src.schemas.card import TechCard
 from src.schemas.discover import (
     CardContentResponse,
     CardDigestResponse,
@@ -1602,6 +1603,22 @@ async def search_repositories(
         "languages": language_options(),
         "note": note,
     }
+
+
+@router.get("/cards/{card_id}", response_model=TechCard)
+async def get_card(card_id: str) -> Dict[str, Any]:
+    """按 id 取单张卡片（匿名可读）。
+
+    学习页现在是独立前端路由 `/cards/:cardId`：刷新页面、从分享链接直接打开时
+    没有列表上下文里的卡片对象，需要按 id 回查。找不到时返回统一错误信封 404，
+    由前端降级回首页，而不是渲染一张空卡片。
+    """
+    from src.services.card_service import find_card
+
+    card = await asyncio.to_thread(find_card, card_id)
+    if card is None:
+        raise ILOException("CARD_NOT_FOUND", f"卡片不存在：{card_id}", status_code=404)
+    return card
 
 
 @router.get("/cards/{card_id}/provenance", response_model=ProvenanceResponse)

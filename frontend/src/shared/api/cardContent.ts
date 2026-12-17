@@ -3,7 +3,16 @@ import type {
   CardContentResponse,
   CardDigestResponse,
   SimilarResponse,
+  TechCard,
 } from '../types/card';
+
+/**
+ * 按 id 取单张卡片 —— 学习页是独立路由 `/cards/:cardId`，刷新或从分享链接
+ * 直接进入时没有列表里的卡片对象，需要回查。卡片不存在时后端返回 404。
+ */
+export function fetchCard(cardId: string): Promise<TechCard> {
+  return api.get<TechCard>(`/discover/cards/${encodeURIComponent(cardId)}`);
+}
 
 /**
  * 卡片原文（仓库 README）快照 —— 「先读原文」页的数据来源。

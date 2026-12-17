@@ -460,9 +460,23 @@ def test_me_and_provenance_contracts_are_exposed(openapi):
         "/api/v1/me/sessions",
         "/api/v1/me/sessions/{session_id}",
         "/api/v1/me/activities",
+        "/api/v1/discover/cards/{card_id}",
         "/api/v1/discover/cards/{card_id}/provenance",
     ):
         assert path in paths, f"契约缺少 {path}"
+
+
+def test_card_detail_is_readable_anonymously(anonymous_client):
+    """学习页独立路由按 id 回查卡片：匿名可读，不存在时返回统一错误信封"""
+    response = anonymous_client.get("/api/v1/discover/cards/article-001")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["id"] == "article-001"
+
+    missing = anonymous_client.get("/api/v1/discover/cards/no-such-card")
+    assert missing.status_code == 404
+    assert missing.json()["code"] == "CARD_NOT_FOUND"
 
 
 def test_provenance_is_readable_anonymously(anonymous_client):

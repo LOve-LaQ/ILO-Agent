@@ -3,7 +3,7 @@ import { useCallback, useRef } from 'react';
 
 import { useToastStore } from '../../../components/ui/toastStore';
 import { useAccessToken } from '../../../shared/api/authToken';
-import { fetchCardContent, fetchCardDigest } from '../../../shared/api/cardContent';
+import { fetchCard, fetchCardContent, fetchCardDigest } from '../../../shared/api/cardContent';
 import { ApiError } from '../../../shared/api/client';
 import {
   fetchSessionDetail,
@@ -101,6 +101,41 @@ export function useLearningSession() {
       console.warn('读取原文失败:', error);
     }
   }, []);
+
+  /**
+   * 按卡片 id 打开学习页（路由 `/cards/:cardId` 的数据装载入口）。
+   *
+   * 从列表点进来时会带上卡片对象（避免多一次请求）；刷新页面或直接打开
+   * 分享链接时没有上下文，回查 `/discover/cards/{id}`。已经在看同一张卡时
+   * 不重复重置，避免路由重渲染把正在读的内容/会话冲掉。
+   */
+  const openCardById = useCallback(
+    async (cardId: string, provided?: TechCard | null) => {
+      const current = useLearningStore.getState();
+      if (current.open && current.card?.id === cardId) return;
+
+      let item = provided && provided.id === cardId ? provided : null;
+      if (!item) {
+        try {
+          item = await fetchCard(cardId);
+        } catch (error) {
+          console.warn('读取卡片失败:', error);
+          showToast('卡片不存在或暂时无法加载');
+          const store = useLearningStore.getState();
+          if (store.card?.id === cardId) {
+            store.setOpen(false);
+            store.setState('idle');
+          }
+          return;
+        }
+      }
+      // 回查期间用户可能已经关掉或切到别的卡片了
+      const latest = useLearningStore.getState();
+      if (latest.open && latest.card?.id === cardId) return;
+      await startLearning(item);
+    },
+    [startLearning, showToast],
+  );
 
   /**
    * 从原文页进入问答态 —— 会话在此刻才创建（「一次学习」= 真的开始问了）。
@@ -310,6 +345,7 @@ export function useLearningSession() {
     question,
     setQuestion,
     startLearning,
+    openCardById,
     startChatting,
     loadDigest,
     showCardPoints,

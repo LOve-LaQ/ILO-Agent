@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useNavigate } from 'react-router-dom';
 
 import { useToastStore } from '../../components/ui/toastStore';
 import { ApiError } from '../../shared/api/client';
 import type { CardTab, TechCard } from '../../shared/types/card';
-import { LearningDrawer } from '../learning/components/LearningDrawer';
-import { useLearningSession } from '../learning/hooks/useLearningSession';
 import { CardGrid } from './components/CardGrid';
 import { EmptyState } from './components/EmptyState';
 import { ErrorState } from './components/ErrorState';
@@ -78,7 +77,7 @@ export function DiscoveryPage({
   });
   const { options: sourceOptions } = useArticleSources(tab === 'article' && !isAuxView);
   const { refreshing, progress, run: runRefresh } = useRefreshCards(tab);
-  const { startLearning } = useLearningSession();
+  const navigate = useNavigate();
 
   const items = data?.items ?? [];
   const total = data?.total;
@@ -108,9 +107,11 @@ export function DiscoveryPage({
 
   const handleStartLearning = useCallback(
     (card: TechCard) => {
-      void startLearning(card);
+      // 学习页是独立路由：手机返回键会回到这里，刷新/分享也落在同一张卡上。
+      // 卡片对象通过 state 带过去，避免路由装载时多一次请求。
+      navigate(`/cards/${encodeURIComponent(card.id)}`, { state: { card } });
     },
-    [startLearning],
+    [navigate],
   );
 
   const showSkeleton = isPending && !refreshing;
@@ -198,7 +199,6 @@ export function DiscoveryPage({
       </main>
 
       {refreshing && <RefreshOverlay progress={progress} />}
-      <LearningDrawer />
     </>
   );
 }

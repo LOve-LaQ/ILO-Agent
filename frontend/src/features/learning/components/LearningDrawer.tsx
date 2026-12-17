@@ -1,5 +1,6 @@
 import clsx from 'clsx';
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 
 import { MarkdownBody } from '../../../components/ui/MarkdownBody';
 import { useLearningSession } from '../hooks/useLearningSession';
@@ -74,7 +75,6 @@ export function LearningDrawer() {
     pending,
     question,
     setQuestion,
-    startLearning,
     startChatting,
     loadDigest,
     showCardPoints,
@@ -84,6 +84,30 @@ export function LearningDrawer() {
     restore,
   } = useLearningSession();
   const chatBoxRef = useRef<HTMLDivElement>(null);
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  /*
+   * 学习页现在是独立路由 `/cards/:cardId`，浏览器/手机的返回键天然会回到
+   * 上一条历史（主页推荐页），不再直接退出网页。
+   *
+   * 关闭按钮与 Esc 必须走同一套历史语义：
+   * - 从应用内点进来的（location.key 不为 default）→ 后退一步；
+   * - 直接打开/刷新在卡片路由上的（没有可回退的站内历史）→ 回首页替换当前项，
+   *   否则 navigate(-1) 会直接退出站点。
+   * - 首页上由 restore() 自动恢复的会话没有路由（pathname 不是 /cards/...）→ 仅关抽屉。
+   */
+  const handleClose = useCallback(() => {
+    if (location.pathname.startsWith('/cards/')) {
+      if (location.key === 'default' || window.history.length <= 1) {
+        navigate('/', { replace: true });
+      } else {
+        navigate(-1);
+      }
+      return;
+    }
+    close();
+  }, [close, location.key, location.pathname, navigate]);
 
   // 刷新或换设备后，从服务端续上最近一次未完成的会话（每次登录态只尝试一次）
   useEffect(() => {
@@ -95,12 +119,12 @@ export function LearningDrawer() {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        close();
+        handleClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, close]);
+  }, [open, handleClose]);
 
   // 新消息或等待回复时自动滚到底部
   useEffect(() => {
@@ -156,7 +180,7 @@ export function LearningDrawer() {
   return (
     <>
       {/* 半透明底 */}
-      <div className="overlay" style={{ zIndex: 45 }} onClick={close} />
+      <div className="overlay" style={{ zIndex: 45 }} onClick={handleClose} />
       <aside className={styles.drawer}>
         <div className={styles.drawerHead}>
           <div style={{ minWidth: 0 }}>
@@ -180,7 +204,7 @@ export function LearningDrawer() {
               )}
             </div>
           </div>
-          <button className={clsx('tiny-btn', styles.close)} type="button" onClick={close}>
+          <button className={clsx('tiny-btn', styles.close)} type="button" onClick={handleClose}>
             ✕
           </button>
         </div>
@@ -214,7 +238,7 @@ export function LearningDrawer() {
                    */
                   isRepo ? (
                     <span className={styles.sourceWarn}>
-                      未取到 README 快照，展示采集时的原始简介
+                      该仓库暂无 README（可能已删除或未提供），以下为采集时的项目简介
                     </span>
                   ) : (
                     <span className={styles.sourceWarn}>采集时的原始简介</span>
@@ -367,7 +391,9 @@ export function LearningDrawer() {
               <SimilarList
                 cardId={card.id}
                 active={state === 'reading'}
-                onPick={(next) => void startLearning(next)}
+                onPick={(next) =>
+                  navigate(`/cards/${encodeURIComponent(next.id)}`, { state: { card: next } })
+                }
               />
             ) : null}
           </div>
