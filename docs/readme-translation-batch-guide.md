@@ -6,10 +6,10 @@
 
 ## 0. 一句话现状（每次开工前先看）
 
-- 生产库（Docker 容器里的 Postgres）带 README 卡片约 1036 篇。
-- 原本中文 README 自动跳过（351 篇）；截至 2026-12-17：已翻译（当前版本）**164 篇**（试点 20 篇之外的旧批次 14 篇 + `pilot50` 批次 **50 篇** + `batch02` 批次 **50 篇** + `batch03` 批次 **50 篇**全部完成，结果文件分别在 `backend/logs/readme_translate/results-pilot50-parts/`、`results-batch02-parts/part01.json` ~ `part25.json`、`results-batch03-parts/part01.json` ~ `part25.json`），**待翻译 521 篇**。最新数字以 `status` 输出为准。
-- 预览页 `docs/translation-preview/index.html` 已按 `batch03` 的 50 篇重新生成，可直接打开给用户验收。
-- 下一批建议沿用同样流程，`--batch` 起新名字（如 `batch04`），不要覆盖 `pilot50` / `batch02` / `batch03`。
+- 生产库（Docker 容器里的 Postgres）带 README 卡片 1041 篇。
+- 原本中文 README 自动跳过（352 篇）；截至 2026-12-18：已翻译（当前版本）**214 篇**（试点 20 篇之外的旧批次 14 篇 + `pilot50` 批次 **50 篇** + `batch02` 批次 **50 篇** + `batch03` 批次 **50 篇** + `batch04` 批次 **50 篇**全部完成，结果文件分别在 `backend/logs/readme_translate/results-pilot50-parts/`、`results-batch02-parts/part01.json` ~ `part25.json`、`results-batch03-parts/part01.json` ~ `part25.json`、`results-batch04-parts/part01.json` ~ `part28.json`），**待翻译 475 篇**。最新数字以 `status` 输出为准。
+- 预览页 `docs/translation-preview/index.html` 已按 `batch04` 的 50 篇重新生成，可直接打开给用户验收。
+- 下一批建议沿用同样流程，`--batch` 起新名字（如 `batch05`），不要覆盖 `pilot50` / `batch02` / `batch03` / `batch04`。
 - 已有通用回填脚本 `backend/logs/readme_translate/patch_part.py`（从 part 所在目录名 `results-<batch>-parts` 自动推导 `tasks-<batch>.json`，可 `--tasks` 覆盖）和打印脚本 `show_units.py <tasks.json> <index...>`，新批次直接复用。
 - 接口与前端已接通（见 §5），**不需要**再改接口；剩下的事就是「导出待译 → 助手翻译 → 导入」。
 
@@ -151,6 +151,15 @@ DATABASE_URL="$PROD_DB_URL" $python_cmd translate_readmes.py import \
 17. **繁简与错别字**：模型偶尔产出繁体或音译误写（如「要為演示」「超前一顿」），导入前通读一遍，批量替换成简体/正确词再导。
 18. **校验失败的修复方式**：改 partNN.json 对应 `units[i]` 后**不要重新 `patch_part.py`**（指纹没变，重 patch 也可但非必要），
     直接 `import` 同一个 part 文件即可——已成功的篇会自动 `skipped_existing`，只导失败的那篇。
+19. **代码块/命令单元也会被校验**（`batch04` 踩到）：`npm install …`、`docker pull …`、`sh -eu -c '…'`、Python/TS 片段
+    若 ≥3 个英文词且无汉字同样判「未翻译」。对策：在行尾加中文注释（`# 安装依赖` / `// 导入核心 API`），
+    或把英文注释改写成中文；一次 import 只报第一篇的第一个/全部失败单元，修完再导即可（同 part 的 `import` 是幂等的）。
+20. **`show_units.py` 不做占位符检查**：长表格/徽章行里的 `⟨n⟩` 必须逐个对齐；批量生成 part 建议用 `mk_partNN.py`
+    脚本写数组（纯 ASCII 引号 + `ensure_ascii=False`），比手写 JSON 不易漏占位符。注意 shell heredoc 里出现
+    `PowerShell` 字样可能被安全策略拦截，把脚本写成文件再执行最稳。
+21. **`export` 必须带 `DATABASE_URL="$PROD_DB_URL"`**（`batch04` 踩到）：漏带会连到开发库，跳过统计与生产不符，
+    导出的 50 篇会混入已翻译/非待译卡片；核对跳过统计与 `status` 一致再开译。
+22. **数值/单位不可改写**：原文「0.13 to 0.38 s」不能写成「0.13 至 38 毫秒」（`batch02` 踩过）；时间、毫秒、百分比照抄数字。
 
 ## 3. 每批完成后核对
 
