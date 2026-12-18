@@ -7,9 +7,9 @@
 ## 0. 一句话现状（每次开工前先看）
 
 - 生产库（Docker 容器里的 Postgres）带 README 卡片 1041 篇。
-- 原本中文 README 自动跳过（352 篇）；截至 2026-12-18：已翻译（当前版本）**464 篇**（试点 20 篇之外的旧批次 14 篇 + `pilot50` 批次 **50 篇** + `batch02` ~ `batch09` 各 **50 篇**全部完成，结果文件分别在 `backend/logs/readme_translate/results-pilot50-parts/`、`results-batch02-parts/` ~ `results-batch09-parts/`，其中 `batch09` 为 `part01.json` ~ `part36.json`，`part36` 是补译被漏掉的卡 11 impasto），**待翻译 225 篇**。最新数字以 `status` 输出为准。
-- 预览页 `docs/translation-preview/index.html` 已按 `batch09` 的 50 篇重新生成（指纹一致 50 篇，50 卡 / 1432 KB），可直接打开给用户验收。
-- 下一批建议沿用同样流程，`--batch` 起新名字（如 `batch10`），不要覆盖 `pilot50` / `batch02` ~ `batch09`。
+- 原本中文 README 自动跳过（352 篇）；截至 2026-12-18：已翻译（当前版本）**514 篇**（试点 20 篇之外的旧批次 14 篇 + `pilot50` 批次 **50 篇** + `batch02` ~ `batch10` 各 **50 篇**全部完成，结果文件分别在 `backend/logs/readme_translate/results-pilot50-parts/`、`results-batch02-parts/` ~ `results-batch10-parts/`，其中 `batch09` 为 `part01.json` ~ `part36.json`（`part36` 补译被漏掉的卡 11 impasto），`batch10` 为 `part01.json` ~ `part26.json`（`part23` 单卡），**待翻译 175 篇**。最新数字以 `status` 输出为准。
+- 预览页 `docs/translation-preview/index.html` 已按 `batch10` 的 50 篇重新生成（指纹一致 50 篇，50 卡 / 1360 KB），可直接打开给用户验收。
+- 下一批建议沿用同样流程，`--batch` 起新名字（如 `batch11`），不要覆盖 `pilot50` / `batch02` ~ `batch10`。
 - 已有通用回填脚本 `backend/logs/readme_translate/patch_part.py`（从 part 所在目录名 `results-<batch>-parts` 自动推导 `tasks-<batch>.json`，可 `--tasks` 覆盖）和打印脚本 `show_units.py <tasks.json> <index...>`，新批次直接复用。
 - 接口与前端已接通（见 §5），**不需要**再改接口；剩下的事就是「导出待译 → 助手翻译 → 导入」。
 
