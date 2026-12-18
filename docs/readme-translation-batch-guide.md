@@ -7,9 +7,9 @@
 ## 0. 一句话现状（每次开工前先看）
 
 - 生产库（Docker 容器里的 Postgres）带 README 卡片 1041 篇。
-- 原本中文 README 自动跳过（352 篇）；截至 2026-12-18：已翻译（当前版本）**364 篇**（试点 20 篇之外的旧批次 14 篇 + `pilot50` 批次 **50 篇** + `batch02` / `batch03` / `batch04` / `batch05` / `batch06` / `batch07` 各 **50 篇**全部完成，结果文件分别在 `backend/logs/readme_translate/results-pilot50-parts/`、`results-batch02-parts/`、`results-batch03-parts/`、`results-batch04-parts/part01.json` ~ `part28.json`、`results-batch05-parts/part01.json` ~ `part24.json`、`results-batch06-parts/part01.json` ~ `part26.json`、`results-batch07-parts/part01.json` ~ `part31.json`），**待翻译 325 篇**。最新数字以 `status` 输出为准。
-- 预览页 `docs/translation-preview/index.html` 已按 `batch07` 的 50 篇重新生成（指纹一致 50 篇，50 卡 / 1323 KB），可直接打开给用户验收。
-- 下一批建议沿用同样流程，`--batch` 起新名字（如 `batch08`），不要覆盖 `pilot50` / `batch02` / `batch03` / `batch04` / `batch05` / `batch06` / `batch07`。
+- 原本中文 README 自动跳过（352 篇）；截至 2026-12-18：已翻译（当前版本）**414 篇**（试点 20 篇之外的旧批次 14 篇 + `pilot50` 批次 **50 篇** + `batch02` ~ `batch08` 各 **50 篇**全部完成，结果文件分别在 `backend/logs/readme_translate/results-pilot50-parts/`、`results-batch02-parts/` ~ `results-batch08-parts/`，其中 `batch08` 为 `part01.json` ~ `part31.json`），**待翻译 275 篇**。最新数字以 `status` 输出为准。
+- 预览页 `docs/translation-preview/index.html` 已按 `batch08` 的 50 篇重新生成（指纹一致 50 篇，50 卡 / 1253 KB），可直接打开给用户验收。
+- 下一批建议沿用同样流程，`--batch` 起新名字（如 `batch09`），不要覆盖 `pilot50` / `batch02` ~ `batch08`。
 - 已有通用回填脚本 `backend/logs/readme_translate/patch_part.py`（从 part 所在目录名 `results-<batch>-parts` 自动推导 `tasks-<batch>.json`，可 `--tasks` 覆盖）和打印脚本 `show_units.py <tasks.json> <index...>`，新批次直接复用。
 - 接口与前端已接通（见 §5），**不需要**再改接口；剩下的事就是「导出待译 → 助手翻译 → 导入」。
 
@@ -188,6 +188,15 @@ DATABASE_URL="$PROD_DB_URL" $python_cmd translate_readmes.py import \
 34. **表格/清单型长文一次一篇**（`batch07` 经验）：`frontier-harness-eval/eval`（87 单元，大量纯表头/耗时单元格）、
     `openJev-verdict-2.0`（88 单元）单独建 part；`Oh My Pi`、`mini-SWE-agent`、`GitHub Copilot CLI` 这类 3 词以上的
     工具名按 rule 2 加中文限定（如「Oh My Pi（框架）」），纯耗时 `43m 48s` 译成「43 分 48 秒」更自然，比例也安全。
+35. **`batch08` 新增自检工具 `b08_util.py`**：`check_write([(idx, item_id, units), ...], outfile)` 一次完成占位符序列比对 +
+    中文存在性 + 长度比检查，全过才写 `results-batch08-parts/partNN.json`；`mk_part_b08_NN.py` 顶部 `sys.path.insert(0, 'logs/readme_translate')`
+    后导入即可，后续批次可复制改名（如 `b09_util.py`）。
+36. **占位符顺序仍是最高频错误（`batch08` 26 处）**：`mk_part` 跑完必看 `issues` 列表再 patch/import；
+    `import` 阶段只报「译文不含中文（疑似未翻译）」的单元（如 `MP4、MOV、M4V`、`PNG、JPEG、HEIC、TIFF` 这类纯格式枚举），
+    加中文前缀（「视频格式：」「图片格式：」）重写该 part 重导即可，已导入的其余卡片会走 `skipped_existing`。
+37. **同一批里单篇单元数差异大**：`batch08` 既有 10 单元的小文，也有 88 单元的 `ComfyUI-VOSR2`、69 单元的 `iOS-GPS-Spoofer`，
+    仍按「2 篇/part，长文单独 1 篇/part」推进，`part01`~`part31` 覆盖卡 0~49 全部 50 篇；收尾用覆盖脚本核对
+    `missing/extra/dup` 为空、`bad_len` 为空再重建预览页。
 
 ## 3. 每批完成后核对
 
