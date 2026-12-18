@@ -7,9 +7,9 @@
 ## 0. 一句话现状（每次开工前先看）
 
 - 生产库（Docker 容器里的 Postgres）带 README 卡片 1041 篇。
-- 原本中文 README 自动跳过（352 篇）；截至 2026-12-18：已翻译（当前版本）**264 篇**（试点 20 篇之外的旧批次 14 篇 + `pilot50` 批次 **50 篇** + `batch02` / `batch03` / `batch04` / `batch05` 各 **50 篇**全部完成，结果文件分别在 `backend/logs/readme_translate/results-pilot50-parts/`、`results-batch02-parts/`、`results-batch03-parts/`、`results-batch04-parts/part01.json` ~ `part28.json`、`results-batch05-parts/part01.json` ~ `part24.json`），**待翻译 425 篇**。最新数字以 `status` 输出为准。
-- 预览页 `docs/translation-preview/index.html` 已按 `batch05` 的 50 篇重新生成，可直接打开给用户验收。
-- 下一批建议沿用同样流程，`--batch` 起新名字（如 `batch06`），不要覆盖 `pilot50` / `batch02` / `batch03` / `batch04` / `batch05`。
+- 原本中文 README 自动跳过（352 篇）；截至 2026-12-18：已翻译（当前版本）**314 篇**（试点 20 篇之外的旧批次 14 篇 + `pilot50` 批次 **50 篇** + `batch02` / `batch03` / `batch04` / `batch05` / `batch06` 各 **50 篇**全部完成，结果文件分别在 `backend/logs/readme_translate/results-pilot50-parts/`、`results-batch02-parts/`、`results-batch03-parts/`、`results-batch04-parts/part01.json` ~ `part28.json`、`results-batch05-parts/part01.json` ~ `part24.json`、`results-batch06-parts/part01.json` ~ `part26.json`），**待翻译 375 篇**。最新数字以 `status` 输出为准。
+- 预览页 `docs/translation-preview/index.html` 已按 `batch06` 的 50 篇重新生成（指纹一致 50 篇，50 卡 / 1583 KB），可直接打开给用户验收。
+- 下一批建议沿用同样流程，`--batch` 起新名字（如 `batch07`），不要覆盖 `pilot50` / `batch02` / `batch03` / `batch04` / `batch05` / `batch06`。
 - 已有通用回填脚本 `backend/logs/readme_translate/patch_part.py`（从 part 所在目录名 `results-<batch>-parts` 自动推导 `tasks-<batch>.json`，可 `--tasks` 覆盖）和打印脚本 `show_units.py <tasks.json> <index...>`，新批次直接复用。
 - 接口与前端已接通（见 §5），**不需要**再改接口；剩下的事就是「导出待译 → 助手翻译 → 导入」。
 
@@ -170,6 +170,16 @@ DATABASE_URL="$PROD_DB_URL" $python_cmd translate_readmes.py import \
     自检里加 `len(src)==len(out)` 断言，`batch05` 的 `part05`/`part15` 就靠这条抓出了漏行。
 26. **完全相同的仓库可复用译文**（`batch04`/`batch05` 均有）：`Gemini-Config-Checker` 系列仓库的英文单元逐字相同，
     可比对 `src` 列表后直接复用已入库译文；`batch05` 前 9 篇复用 `batch04` 的 part24 译文，一次导入成功。
+27. **占位符必须按序列比对，不能只比集合**（`batch06` 高频）：`⟨0⟩/⟨1⟩` 互换、重复次数不符都会让表格/徽章行语义错位。
+    自检写 `re.findall(r'⟨\d+⟩', src) != re.findall(r'⟨\d+⟩', out)`，比 `set(...)` 严格；`part23` 的 `laya` u8 就卡在这里。
+28. **纯数字/速率表头也要含汉字**（`batch06`）：`3153 tok/s`、`1.52M tokens`、`vLLM 0.32 MTP3` 会被判「未翻译」；
+    改成「每秒 3,153 token」「152 万 token（词元）」「vLLM 0.32 MTP3（旧版）」再导。
+29. **数值与单位照抄**（`batch06`）：`0.12 to 0.31 s` 写成「0.12 至 0.31 秒」可以，但别改成「0.12 至 31 毫秒」；
+    token/s、GiB、上下文长度（263k / 499k / 990k）都不要自作换算。
+30. **长篇表格优先拆单篇 part**（`batch06` 经验）：95 单元以上的长 README 单独建 `partNN.json`，
+    表格行逐行对齐；`import` 报「译文偏短」多为表头/短标签，属 warning，不阻塞入库。
+31. **批次完整性收尾**（`batch06` 新增）：导入完用脚本比对 `tasks-<batch>.json` 与所有 `results-<batch>-parts/part*.json`
+    的 `item_id`，确认 `missing/extra/dup` 都是空，再 `status`、重建预览页，最后更新 §0 交接状态。
 
 ## 3. 每批完成后核对
 
