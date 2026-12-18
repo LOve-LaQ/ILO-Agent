@@ -7,9 +7,9 @@
 ## 0. 一句话现状（每次开工前先看）
 
 - 生产库（Docker 容器里的 Postgres）带 README 卡片 1041 篇。
-- 原本中文 README 自动跳过（352 篇）；截至 2026-12-18：已翻译（当前版本）**414 篇**（试点 20 篇之外的旧批次 14 篇 + `pilot50` 批次 **50 篇** + `batch02` ~ `batch08` 各 **50 篇**全部完成，结果文件分别在 `backend/logs/readme_translate/results-pilot50-parts/`、`results-batch02-parts/` ~ `results-batch08-parts/`，其中 `batch08` 为 `part01.json` ~ `part31.json`），**待翻译 275 篇**。最新数字以 `status` 输出为准。
-- 预览页 `docs/translation-preview/index.html` 已按 `batch08` 的 50 篇重新生成（指纹一致 50 篇，50 卡 / 1253 KB），可直接打开给用户验收。
-- 下一批建议沿用同样流程，`--batch` 起新名字（如 `batch09`），不要覆盖 `pilot50` / `batch02` ~ `batch08`。
+- 原本中文 README 自动跳过（352 篇）；截至 2026-12-18：已翻译（当前版本）**464 篇**（试点 20 篇之外的旧批次 14 篇 + `pilot50` 批次 **50 篇** + `batch02` ~ `batch09` 各 **50 篇**全部完成，结果文件分别在 `backend/logs/readme_translate/results-pilot50-parts/`、`results-batch02-parts/` ~ `results-batch09-parts/`，其中 `batch09` 为 `part01.json` ~ `part36.json`，`part36` 是补译被漏掉的卡 11 impasto），**待翻译 225 篇**。最新数字以 `status` 输出为准。
+- 预览页 `docs/translation-preview/index.html` 已按 `batch09` 的 50 篇重新生成（指纹一致 50 篇，50 卡 / 1432 KB），可直接打开给用户验收。
+- 下一批建议沿用同样流程，`--batch` 起新名字（如 `batch10`），不要覆盖 `pilot50` / `batch02` ~ `batch09`。
 - 已有通用回填脚本 `backend/logs/readme_translate/patch_part.py`（从 part 所在目录名 `results-<batch>-parts` 自动推导 `tasks-<batch>.json`，可 `--tasks` 覆盖）和打印脚本 `show_units.py <tasks.json> <index...>`，新批次直接复用。
 - 接口与前端已接通（见 §5），**不需要**再改接口；剩下的事就是「导出待译 → 助手翻译 → 导入」。
 
@@ -191,12 +191,19 @@ DATABASE_URL="$PROD_DB_URL" $python_cmd translate_readmes.py import \
 35. **`batch08` 新增自检工具 `b08_util.py`**：`check_write([(idx, item_id, units), ...], outfile)` 一次完成占位符序列比对 +
     中文存在性 + 长度比检查，全过才写 `results-batch08-parts/partNN.json`；`mk_part_b08_NN.py` 顶部 `sys.path.insert(0, 'logs/readme_translate')`
     后导入即可，后续批次可复制改名（如 `b09_util.py`）。
-36. **占位符顺序仍是最高频错误（`batch08` 26 处）**：`mk_part` 跑完必看 `issues` 列表再 patch/import；
+36. **占位符顺序仍是最高频错误（`batch08` 及之前，旧自检时代的 26 处）**：`batch09` 起已改用后端同源自检（见第 38 条），**顺序无关**，不要为迁就顺序硬改中文语序；`mk_part` 跑完仍必看 `issues` 列表再 patch/import；
     `import` 阶段只报「译文不含中文（疑似未翻译）」的单元（如 `MP4、MOV、M4V`、`PNG、JPEG、HEIC、TIFF` 这类纯格式枚举），
     加中文前缀（「视频格式：」「图片格式：」）重写该 part 重导即可，已导入的其余卡片会走 `skipped_existing`。
 37. **同一批里单篇单元数差异大**：`batch08` 既有 10 单元的小文，也有 88 单元的 `ComfyUI-VOSR2`、69 单元的 `iOS-GPS-Spoofer`，
     仍按「2 篇/part，长文单独 1 篇/part」推进，`part01`~`part31` 覆盖卡 0~49 全部 50 篇；收尾用覆盖脚本核对
     `missing/extra/dup` 为空、`bad_len` 为空再重建预览页。
+38. **自检改用与后端同源的 `trl_check.py`（`batch09` 起）**：旧的 `b08_util.py` 自行实现规则，比后端更严——
+    它按**顺序**比对占位符，但后端 `validate_unit` 是 `sorted()` 比对、`restore_text` 按编号还原，**顺序无关**；
+    `batch08` 为此白改了 26 处。现在 `trl_check.build_checker('<batch>')` 直接调用后端 `validate_unit`，
+    并保留「短命令原样保留」例外、>2.5 倍过长、残留英文 warning 等规则，`import` 不再有意外报错。
+    整批离线预检：`python logs/readme_translate/trl_check.py <batch>`（不连库）。
+    新批次只需 `bXX_util.py` 一行 `check_write = build_checker('batchXX')`。
+39. **别跳号分 part（`batch09` 教训）**：`part06` 导了卡 9、10，`part07` 从卡 12 开始，卡 11（`impasto`，93 单元）整篇被漏；直到 50 篇全导完覆盖校验才抓出，补成 `part36.json`。每次写 `mk_part` 后记录「part → 卡片下标」，收尾必须跑覆盖校验（50/50、missing/extra/dup/bad_len 全空），不要只看总数。
 
 ## 3. 每批完成后核对
 
