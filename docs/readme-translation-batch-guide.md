@@ -7,9 +7,9 @@
 ## 0. 一句话现状（每次开工前先看）
 
 - 生产库（Docker 容器里的 Postgres）带 README 卡片 1041 篇。
-- 原本中文 README 自动跳过（352 篇）；截至 2026-12-18：已翻译（当前版本）**214 篇**（试点 20 篇之外的旧批次 14 篇 + `pilot50` 批次 **50 篇** + `batch02` 批次 **50 篇** + `batch03` 批次 **50 篇** + `batch04` 批次 **50 篇**全部完成，结果文件分别在 `backend/logs/readme_translate/results-pilot50-parts/`、`results-batch02-parts/part01.json` ~ `part25.json`、`results-batch03-parts/part01.json` ~ `part25.json`、`results-batch04-parts/part01.json` ~ `part28.json`），**待翻译 475 篇**。最新数字以 `status` 输出为准。
-- 预览页 `docs/translation-preview/index.html` 已按 `batch04` 的 50 篇重新生成，可直接打开给用户验收。
-- 下一批建议沿用同样流程，`--batch` 起新名字（如 `batch05`），不要覆盖 `pilot50` / `batch02` / `batch03` / `batch04`。
+- 原本中文 README 自动跳过（352 篇）；截至 2026-12-18：已翻译（当前版本）**264 篇**（试点 20 篇之外的旧批次 14 篇 + `pilot50` 批次 **50 篇** + `batch02` / `batch03` / `batch04` / `batch05` 各 **50 篇**全部完成，结果文件分别在 `backend/logs/readme_translate/results-pilot50-parts/`、`results-batch02-parts/`、`results-batch03-parts/`、`results-batch04-parts/part01.json` ~ `part28.json`、`results-batch05-parts/part01.json` ~ `part24.json`），**待翻译 425 篇**。最新数字以 `status` 输出为准。
+- 预览页 `docs/translation-preview/index.html` 已按 `batch05` 的 50 篇重新生成，可直接打开给用户验收。
+- 下一批建议沿用同样流程，`--batch` 起新名字（如 `batch06`），不要覆盖 `pilot50` / `batch02` / `batch03` / `batch04` / `batch05`。
 - 已有通用回填脚本 `backend/logs/readme_translate/patch_part.py`（从 part 所在目录名 `results-<batch>-parts` 自动推导 `tasks-<batch>.json`，可 `--tasks` 覆盖）和打印脚本 `show_units.py <tasks.json> <index...>`，新批次直接复用。
 - 接口与前端已接通（见 §5），**不需要**再改接口；剩下的事就是「导出待译 → 助手翻译 → 导入」。
 
@@ -160,6 +160,16 @@ DATABASE_URL="$PROD_DB_URL" $python_cmd translate_readmes.py import \
 21. **`export` 必须带 `DATABASE_URL="$PROD_DB_URL"`**（`batch04` 踩到）：漏带会连到开发库，跳过统计与生产不符，
     导出的 50 篇会混入已翻译/非待译卡片；核对跳过统计与 `status` 一致再开译。
 22. **数值/单位不可改写**：原文「0.13 to 0.38 s」不能写成「0.13 至 38 毫秒」（`batch02` 踩过）；时间、毫秒、百分比照抄数字。
+23. **写 part 前先本地自检**（`batch05` 经验，强烈建议固定成脚本）：对每个单元核对 ① `⟨n⟩` 占位符集合与原文完全一致；
+    ② 原文 ≥3 个英文词且译文无汉字 → 判未翻译；③ `len(译)/len(原)` 不小于 0.12。三关都过再写 JSON，能避免反复
+    `import` 试错。`batch05` 靠这一步一次性通过 24 个 part 中的绝大多数。
+24. **纯英文标题/品牌/版本单元要加中文限定**（`batch05` 高频）：`CSS vs SCSS vs LollipopCSS`、`Awesome Jev / TypeSafe`、
+    `iOS 27.2 beta 1 – beta 2`、`DINOv3 ViT-S/16 模型`、`Poly Haven、Sketchfab、Poly Pizza 三家素材库`、
+    `Cloudflare Workers AI 平台` 等，字面照抄会被判「未翻译」。短表头（如 `RL`、`IH`）保持原文即可（≤7 词例外）。
+25. **译文单元数量必须与原文一一对应**：写数组时最容易漏一整行（如把原文两行合成一行），后续所有占位符都会错位。
+    自检里加 `len(src)==len(out)` 断言，`batch05` 的 `part05`/`part15` 就靠这条抓出了漏行。
+26. **完全相同的仓库可复用译文**（`batch04`/`batch05` 均有）：`Gemini-Config-Checker` 系列仓库的英文单元逐字相同，
+    可比对 `src` 列表后直接复用已入库译文；`batch05` 前 9 篇复用 `batch04` 的 part24 译文，一次导入成功。
 
 ## 3. 每批完成后核对
 
